@@ -64,25 +64,23 @@ if config.peers:
 
 ## 2. Representação binária comum
 
-Todas as mensagens começam com um cabeçalho de 16 bytes. Os campos numéricos são
+Todas as mensagens começam com um cabeçalho de 15 bytes. Os campos numéricos são
 *unsigned* e big-endian (ordem de rede):
 
 ```python
 MAGIC = b"CC"
-VERSION = 1
-HEADER_SIZE = 16
+HEADER_SIZE = 15
 
-return (MAGIC + uint(VERSION, 1) + uint(kind, 1)
+return (MAGIC + uint(kind, 1)
         + uint(len(body), 4) + uint(transmission_id, 8) + body)
 ```
 
 | Offset | Tamanho | Campo |
 | ---: | ---: | --- |
 | 0 | 2 | `CC`, identificador do protocolo |
-| 2 | 1 | versão, atualmente `1` |
-| 3 | 1 | tipo (`Kind`) |
-| 4 | 4 | comprimento do corpo em bytes |
-| 8 | 8 | `transmission_id` |
+| 2 | 1 | tipo (`Kind`) |
+| 3 | 4 | comprimento do corpo em bytes |
+| 7 | 8 | `transmission_id` |
 
 O `transmission_id` identifica uma transmissão **num salto**. Não é o mesmo que
 o `message_id`: o primeiro associa ACKs a um datagrama; o segundo identifica a
@@ -90,7 +88,7 @@ publicação lógica e mantém-se desde o publisher até ao subscriber.
 
 O tamanho no cabeçalho permite encontrar o fim de uma frame sem delimitadores
 (que poderiam ocorrer no `payload`). Antes de interpretar um corpo, `read_header`
-valida *magic*, versão, tipo conhecido e limite de tamanho. No corpo, cada
+valida *magic*, tipo conhecido e limite de tamanho. No corpo, cada
 descodificador chama `Reader.finish()`: bytes residuais também são erro, evitando
 aceitar extensões ou campos silenciosamente ignorados.
 

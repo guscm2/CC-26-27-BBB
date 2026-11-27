@@ -167,7 +167,7 @@ Não há dissector personalizado: usar Follow TCP Stream e os bytes descritos em
 - HELLO (tipo 1), WELCOME (2) completo antes do primeiro UDP do cliente;
   porta 7311 nos dois bytes após os oito bytes de sessão do WELCOME.
 - SUBSCRIBE (3) e OK (5); PUBLISH (16), DELIVER (17), ACK (18).
-- Cabeçalho comum: `43 43 01`, tipo no offset 3, tamanho no 4, txid no 8.
+- Cabeçalho comum (15 B): `43 43`, tipo no offset 2, tamanho no 3, txid no 7.
 - Session ID muda no salto do broker; tópico/message_id permanecem iguais.
 - Repetições a aproximadamente 250 ms, ACK associado ao txid correto,
   várias publicações antes de terminar a confirmação de todas.

@@ -4,8 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 MAGIC = b"CC"
-VERSION = 1
-HEADER_SIZE = 16
+HEADER_SIZE = 15
 MAX_DATAGRAM = 65507
 MAX_BODY = MAX_DATAGRAM - HEADER_SIZE
 MAX_ID = (1 << 64) - 1
@@ -92,23 +91,23 @@ def encode_frame(kind, transmission_id, body=b""):
         raise ProtocolError("unknown message type") from exc
     if len(body) > MAX_BODY:
         raise ProtocolError("body too large")
-    return (MAGIC + uint(VERSION, 1) + uint(kind, 1)
+    return (MAGIC + uint(kind, 1)
             + uint(len(body), 4) + uint(transmission_id, 8) + body)
 
 
 def read_header(data):
     if len(data) < HEADER_SIZE:
         raise ProtocolError("truncated header")
-    if data[:2] != MAGIC or data[2] != VERSION:
+    if data[:2] != MAGIC:
         raise ProtocolError("unsupported protocol")
     try:
-        kind = Kind(data[3])
+        kind = Kind(data[2])
     except ValueError as exc:
         raise ProtocolError("unknown message type") from exc
-    size = int.from_bytes(data[4:8], "big")
+    size = int.from_bytes(data[3:7], "big")
     if size > MAX_BODY:
         raise ProtocolError("body too large")
-    return kind, size, int.from_bytes(data[8:16], "big")
+    return kind, size, int.from_bytes(data[7:15], "big")
 
 
 def decode_datagram(data):

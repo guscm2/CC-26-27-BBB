@@ -9,14 +9,17 @@ explicitamente em `protocol.py`; não se usa uma biblioteca de serialização.
 | Offset | Tamanho | Campo |
 | --- | --- | --- |
 | 0 | 2 | magic: bytes `CC` |
-| 2 | 1 | versão: 1 |
-| 3 | 1 | tipo de mensagem |
-| 4 | 4 | comprimento do corpo em bytes |
-| 8 | 8 | transmission_id |
+| 2 | 1 | tipo de mensagem |
+| 3 | 4 | comprimento do corpo em bytes |
+| 7 | 8 | transmission_id |
+
+O cabeçalho fixo tem 15 bytes. Não há campo de versão: os três papéis são
+entregues e executados a partir do mesmo arquivo, pelo que nunca coexistem versões
+diferentes do protocolo; o magic já basta para rejeitar dados que não são do protocolo.
 
 O TCP pode dividir ou juntar mensagens: `pop_frame` retém dados incompletos e
 consome uma mensagem de cada vez. No UDP, um datagrama contém exatamente uma
-mensagem. O máximo total é 65507 bytes; valores maiores, versões/tipos inválidos,
+mensagem. O máximo total é 65507 bytes; valores maiores, magic/tipos inválidos,
 truncamentos e bytes excedentes são rejeitados. Na prática, usar conteúdos pequenos
 para não depender de fragmentação IP.
 
@@ -85,12 +88,12 @@ arranque; não há recuperação persistente. O par tópico/message_id identific
 publicação, de acordo com a condição do enunciado de tópicos distintos por publisher.
 
 WELCOME exige sessão e porta não nulas e um ID válido. IDs não contêm espaços nem
-caracteres de controlo C0/C1/DEL e têm no máximo 65479 bytes. Tópicos/filtros têm
-no máximo 65440 bytes, deixando espaço para os 23 bytes de campos da publicação
+caracteres de controlo C0/C1/DEL e têm no máximo 65480 bytes. Tópicos/filtros têm
+no máximo 65441 bytes, deixando espaço para os 23 bytes de campos da publicação
 e para `reading=` seguido de um inteiro de 64 bits. Estas fronteiras são verificadas
 antes de publicar. São limites de representação; para o CORE usar tópicos pequenos.
 
-UDP truncado, com comprimentos incorretos, tipo/versão inválidos ou UTF-8 inválido
+UDP truncado, com comprimentos incorretos, magic/tipo inválidos ou UTF-8 inválido
 é descartado sem terminar o processo. Cabeçalho TCP inválido fecha essa ligação;
 corpo inválido num pedido completo recebe ERROR quando possível. Um EOF com uma
 mensagem parcial descarta-a e limpa a sessão. Frames TCP incompletos esperam mais
