@@ -1,5 +1,7 @@
 """Configuration for the single-broker implementation."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import ipaddress
 import math

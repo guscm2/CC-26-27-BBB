@@ -6,14 +6,13 @@ import socket
 import time
 
 from protocol import (
-    Kind, MAX_DATAGRAM, MAX_ID, ProtocolError, Reader, decode_datagram,
-    encode_frame, hello_body, parse_welcome, pop_frame,
+    Kind, MAX_DATAGRAM, MAX_ID, ProtocolError, decode_datagram,
+    encode_frame, hello_body, parse_error, parse_welcome, pop_frame,
 )
 
 CONNECT_TIMEOUT = 10.0
 CONTROL_TIMEOUT = 10.0
 CONNECT_RETRY = 0.1
-RETRY_INTERVAL = 0.25
 IO_BATCH = 64
 MAX_CONTROL_BUFFER = 1024 * 1024
 
@@ -91,12 +90,12 @@ class NetworkClient:
             mask |= selectors.EVENT_WRITE
         self.selector.modify(self.tcp, mask, "tcp")
 
-    def _request(self, kind, body=b""):
+    def _request(self, kind, body=b"", qos=0):
         if self.next_control_id > MAX_ID:
             raise ProtocolError("control ID exhausted; start a new session")
         txid = self.next_control_id
         self.next_control_id += 1
-        self.outgoing.extend(encode_frame(kind, txid, body))
+        self.outgoing.extend(encode_frame(kind, txid, body, qos))
         if len(self.outgoing) > MAX_CONTROL_BUFFER:
             raise ProtocolError("too many queued control requests")
         self.requests[txid] = (kind, time.monotonic() + CONTROL_TIMEOUT)
@@ -146,10 +145,7 @@ class NetworkClient:
         if request is None:
             raise ProtocolError("unexpected control reply ID")
         if frame.kind == Kind.ERROR:
-            reader = Reader(frame.body)
-            message = reader.text()
-            reader.finish()
-            raise ProtocolError("broker rejected request: " + message)
+            raise ProtocolError("broker rejected request: " + parse_error(frame.body))
         if request[0] == Kind.HELLO:
             if frame.kind != Kind.WELCOME:
                 raise ProtocolError("expected WELCOME")
@@ -188,6 +184,8 @@ class NetworkClient:
         self.log.flush()
 
     def _disconnected(self):
+        if not self.ready:
+            raise ConnectionError("broker closed the connection before WELCOME")
         # An evicted subscriber must not reconnect or consume queued datagrams.
         self.stop()
 

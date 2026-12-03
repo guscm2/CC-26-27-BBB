@@ -3,9 +3,10 @@
 from dataclasses import dataclass
 import heapq
 
-from client import NetworkClient, RETRY_INTERVAL, IO_BATCH
+from client import NetworkClient, IO_BATCH
 from protocol import (
-    Kind, Role, MAX_ID, ProtocolError, encode_frame, parse_ack, publication_body,
+    Kind, Role, MAX_ID, RETRY_INTERVAL, ProtocolError, encode_frame, parse_ack,
+    publication_body,
 )
 
 
@@ -48,11 +49,12 @@ class Publisher(NetworkClient):
             self.next_transmission_id += 1
             payload = f"reading={generated + 1}".encode("utf-8")
             packet = encode_frame(Kind.PUBLISH, txid, publication_body(
-                self.session_id, flow.qos, message_id, flow.topic, payload))
-            self.pending[txid] = Pending(packet, now)
-            self._send_udp(packet)
+                self.session_id, message_id, flow.topic, payload), flow.qos)
+            # Log first, so no delivery can be logged before its publication.
             # Retries reuse the bytes and do not add another publication log line.
             self._write_log(flow.topic, message_id)
+            self.pending[txid] = Pending(packet, now)
+            self._send_udp(packet)
             if generated + 1 < flow.count:
                 heapq.heappush(self.schedule, (due + 1 / flow.rate, index, generated + 1))
         if not self.schedule and self.drain_deadline is None:

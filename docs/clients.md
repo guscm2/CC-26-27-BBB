@@ -1,7 +1,7 @@
 # Publisher e subscriber
 
 Os dois clientes usam diretamente sockets TCP e UDP e apenas a biblioteca padrão
-de Python (3.10 ou superior, tal como os tipos usados no broker existente).
+de Python 3 (testado com 3.12).
 `main.py` escolhe qualquer um dos três papéis.
 
 ## Experimentar
@@ -37,7 +37,7 @@ pela resposta WELCOME. Cada cliente anuncia no HELLO a sua porta UDP efémera.
   validação da origem dos datagramas e ciclo de eventos comum.
 - `src/publisher/publisher.py`: geração dos fluxos e retransmissão de publicações.
 - `src/subscriber/subscriber.py`: filtros, ações temporizadas, entrega e ACK.
-- `src/protocol.py`: formato binário partilhado com o broker existente.
+- `src/protocol.py`: formato binário dos dois protocolos, partilhado pelos três papéis.
 
 ## Publisher
 
@@ -45,9 +45,9 @@ Depois do WELCOME, espera `start_after` segundos. Uma fila ordenada pelos próxi
 instantes de envio permite gerar vários fluxos ao mesmo tempo, cada um com o seu
 `count`, `rate`, tópico e qos. O conteúdo sintético é `reading=1`, `reading=2`, etc.
 
-Cada publicação recebe um `message_id` de 64 bits. Cada envio inicial recebe também
+Cada publicação recebe um `message_id` de 32 bits. Cada envio inicial recebe também
 um identificador de transmissão, de âmbito local à sessão. São contadores separados;
-uma retransmissão conserva ambos. Não se reutilizam IDs quando esgotam os 64 bits:
+uma retransmissão conserva ambos. Não se reutilizam IDs quando esgotam os 32 bits:
 o processo termina com erro. Os IDs de publicação reiniciam numa nova execução;
 não há recuperação persistente de sessões neste trabalho.
 
@@ -56,7 +56,8 @@ Várias publicações podem estar em trânsito; não se espera pelo ACK de uma p
 gerar a seguinte. Esta implementação não impõe uma janela máxima de pendentes,
 pelo que o consumo de memória cresce com a carga e a duração de uma interrupção.
 
-Cada mensagem é registada apenas no envio inicial. O ACK deve vir do endereço e
+Cada mensagem é registada apenas no envio inicial, imediatamente antes de ser
+enviada (assim nenhuma entrega fica com instante anterior). O ACK deve vir do endereço e
 porta UDP do broker, conter a sessão correta e corresponder a um envio pendente.
 Depois da última publicação, o processo termina assim que todos os ACKs chegam,
 ou ao esgotar `drain`, mesmo que sobrem pendentes. Esse limite pode, por definição,
@@ -105,26 +106,5 @@ de `duration`/`drain` à espera de OK. Se o TCP não aceitar todos os bytes naqu
 instante, o fecho TCP permite ao broker limpar a sessão. Se a sessão do publisher
 for fechada antes de terminar os envios/ACKs, o publisher termina com erro.
 
-## Validação
-
-```sh
-python3 -m unittest discover -s tests -v
-```
-
-Os testes determinísticos incluem configurações, temporizadores, retransmissão
-seletiva, G1/G2, ações `at` e trocas binárias com os handlers reais do broker,
-introduzindo perdas de publicações, entregas e ACKs em memória.
-
-`test_network.py` inicia os processos reais a partir de outra diretoria e verifica
-fan-out, seletividade, filtros sobrepostos e logs. Se o ambiente proibir sockets,
-esse teste é marcado como ignorado com a razão explícita. Isso não substitui a
-execução no CORE, as capturas de tráfego nem os testes SIGSTOP/SIGCONT no ambiente
-de demonstração. As ligações entre vários brokers continuam por implementar.
-
-`test_integration.py` acrescenta perdas determinísticas com sockets reais,
-estabelecimento de sessão fragmentado, drain sem ACKs, expulsão com observação do
-fecho TCP, SIGSTOP/SIGCONT curto/longo, SIGTERM e execução de um ZIP extraído com
-os três intérpretes sem site-packages (`-S`). `test_review.py` verifica limites
-binários, validação de configurações, IDs e transições dos temporizadores.
-`test_artifacts.py` verifica as configurações CORE e o formato do arquivo.
-O launcher de perdas `tests/loss_runner.py` só é usado nos testes; não altera run.sh.
+Se o broker fechar a ligação antes de enviar o WELCOME, qualquer cliente termina
+com erro. Os ensaios na topologia CORE estão descritos em [core.md](core.md).

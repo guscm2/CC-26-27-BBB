@@ -2,7 +2,7 @@
 
 from client import NetworkClient
 from protocol import (
-    Kind, Role, encode_frame, matches, parse_publication, string, subscribe_body, uint,
+    Kind, Role, ack_body, encode_frame, filter_body, matches, parse_publication,
 )
 
 
@@ -22,7 +22,7 @@ class Subscriber(NetworkClient):
         self._tick(now)
 
     def _subscribe(self, topic_filter, qos):
-        self._request(Kind.SUBSCRIBE, subscribe_body(topic_filter, qos))
+        self._request(Kind.SUBSCRIBE, filter_body(topic_filter), qos)
         self.subscriptions[topic_filter] = qos
 
     def _tick(self, now):
@@ -34,13 +34,13 @@ class Subscriber(NetworkClient):
             if action.operation == "subscribe":
                 self._subscribe(action.topic_filter, action.qos)
             else:
-                self._request(Kind.UNSUBSCRIBE, string(action.topic_filter))
+                self._request(Kind.UNSUBSCRIBE, filter_body(action.topic_filter))
                 self.subscriptions.pop(action.topic_filter, None)
 
     def _datagram(self, frame):
         if frame.kind != Kind.DELIVER:
             return
-        publication = parse_publication(frame.body)
+        publication = parse_publication(frame)
         if publication.session_id != self.session_id:
             return
         interested = any(matches(publication.topic, f) for f in self.subscriptions)
@@ -52,4 +52,4 @@ class Subscriber(NetworkClient):
         # ACK duplicates and in-flight data cancelled by a recent unsubscribe too.
         # Flush precedes ACK: acceptance must mean the log line already exists.
         self._send_udp(encode_frame(Kind.ACK, frame.transmission_id,
-                                    uint(self.session_id, 8)))
+                                    ack_body(self.session_id)))

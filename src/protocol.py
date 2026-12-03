@@ -1,13 +1,24 @@
-"""Binary SubControl/EventCast wire format; see docs/protocol.md."""
+"""Binary SubControl/EventCast wire format; see docs/protocol.md.
+
+Fixed header (7 bytes), the same on TCP and UDP:
+
+    byte 0     : type (4 high bits) | qos (2 bits) | reserved (2 low bits, always 0)
+    bytes 1-2  : body length
+    bytes 3-6  : transmission_id
+
+All integers are unsigned big endian. A text field is 1 length byte followed by
+that many UTF-8 bytes. IDs (transmission, session, message) use 4 bytes.
+"""
 
 from dataclasses import dataclass
 from enum import IntEnum
 
-MAGIC = b"CC"
-HEADER_SIZE = 15
-MAX_DATAGRAM = 65507
-MAX_BODY = MAX_DATAGRAM - HEADER_SIZE
-MAX_ID = (1 << 64) - 1
+HEADER_SIZE = 7
+MAX_DATAGRAM = 65507                     # largest UDP payload over IPv4
+MAX_BODY = MAX_DATAGRAM - HEADER_SIZE    # fits in the 2-byte length field
+MAX_ID = (1 << 32) - 1                   # every ID is 4 bytes; counters never wrap
+MAX_TEXT = 255                           # a text length is 1 byte
+RETRY_INTERVAL = 0.25                    # UDP retransmission timer (seconds)
 
 
 class ProtocolError(ValueError):
@@ -15,6 +26,7 @@ class ProtocolError(ValueError):
 
 
 class Kind(IntEnum):
+    # SubControl (TCP)
     HELLO = 1
     WELCOME = 2
     SUBSCRIBE = 3
@@ -22,9 +34,14 @@ class Kind(IntEnum):
     OK = 5
     ERROR = 6
     BYE = 7
-    PUBLISH = 16
-    DELIVER = 17
-    ACK = 18
+    # EventCast (UDP)
+    PUBLISH = 8
+    DELIVER = 9
+    ACK = 10
+
+
+# Only these types carry a QoS (1 or 2) in the header; all others carry 0.
+KINDS_WITH_QOS = frozenset({Kind.SUBSCRIBE, Kind.PUBLISH, Kind.DELIVER})
 
 
 class Role(IntEnum):
@@ -40,14 +57,15 @@ def uint(value, size):
 
 
 def valid_name(value):
-    return (bool(value) and len(value.encode("utf-8")) <= MAX_BODY - 12
+    """IDs, topics and filters: 1..255 UTF-8 bytes, no spaces or control characters."""
+    return (bool(value) and len(value.encode("utf-8")) <= MAX_TEXT
             and not any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159
                         for c in value))
 
 
-def string(value):
+def text(value):
     data = value.encode("utf-8")
-    return uint(len(data), 2) + data
+    return uint(len(data), 1) + data
 
 
 class Reader:
@@ -68,9 +86,12 @@ class Reader:
 
     def text(self):
         try:
-            return self.take(self.number(2)).decode("utf-8")
+            return self.take(self.number(1)).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ProtocolError("invalid UTF-8") from exc
+
+    def rest(self):
+        return self.take(len(self.data) - self.offset)
 
     def finish(self):
         if self.offset != len(self.data):
@@ -80,58 +101,72 @@ class Reader:
 @dataclass(frozen=True)
 class Frame:
     kind: Kind
+    qos: int
     transmission_id: int
     body: bytes
 
 
-def encode_frame(kind, transmission_id, body=b""):
+def _check_qos(kind, qos):
+    expected = (1, 2) if kind in KINDS_WITH_QOS else (0,)
+    if qos not in expected:
+        raise ProtocolError(f"invalid QoS {qos} for {kind.name}")
+
+
+def encode_frame(kind, transmission_id, body=b"", qos=0):
     try:
         kind = Kind(kind)
     except ValueError as exc:
         raise ProtocolError("unknown message type") from exc
+    _check_qos(kind, qos)
     if len(body) > MAX_BODY:
         raise ProtocolError("body too large")
-    return (MAGIC + uint(kind, 1)
-            + uint(len(body), 4) + uint(transmission_id, 8) + body)
+    first = (kind << 4) | (qos << 2)
+    return uint(first, 1) + uint(len(body), 2) + uint(transmission_id, 4) + body
 
 
 def read_header(data):
+    """Return (kind, qos, body length, transmission_id) from the first 7 bytes."""
     if len(data) < HEADER_SIZE:
         raise ProtocolError("truncated header")
-    if data[:2] != MAGIC:
-        raise ProtocolError("unsupported protocol")
+    first = data[0]
+    if first & 0b11:
+        raise ProtocolError("reserved header bits must be zero")
     try:
-        kind = Kind(data[2])
+        kind = Kind(first >> 4)
     except ValueError as exc:
         raise ProtocolError("unknown message type") from exc
-    size = int.from_bytes(data[3:7], "big")
+    qos = (first >> 2) & 0b11
+    _check_qos(kind, qos)
+    size = int.from_bytes(data[1:3], "big")
     if size > MAX_BODY:
         raise ProtocolError("body too large")
-    return kind, size, int.from_bytes(data[7:15], "big")
+    return kind, qos, size, int.from_bytes(data[3:7], "big")
 
 
 def decode_datagram(data):
-    kind, size, transmission_id = read_header(data)
+    kind, qos, size, transmission_id = read_header(data)
     if len(data) != HEADER_SIZE + size:
         raise ProtocolError("datagram length mismatch")
-    return Frame(kind, transmission_id, data[HEADER_SIZE:])
+    return Frame(kind, qos, transmission_id, bytes(data[HEADER_SIZE:]))
 
 
 def pop_frame(buffer):
     """Consume one complete TCP frame, leaving partial/coalesced frames intact."""
     if len(buffer) < HEADER_SIZE:
         return None
-    kind, size, transmission_id = read_header(buffer)
+    kind, qos, size, transmission_id = read_header(buffer)
     end = HEADER_SIZE + size
     if len(buffer) < end:
         return None
-    frame = Frame(kind, transmission_id, bytes(buffer[HEADER_SIZE:end]))
+    frame = Frame(kind, qos, transmission_id, bytes(buffer[HEADER_SIZE:end]))
     del buffer[:end]
     return frame
 
 
+# --- SubControl bodies -------------------------------------------------------
+
 def hello_body(role, data_port, client_id):
-    return uint(role, 1) + uint(data_port, 2) + string(client_id)
+    return uint(role, 1) + uint(data_port, 2) + text(client_id)
 
 
 def parse_hello(body):
@@ -148,25 +183,49 @@ def parse_hello(body):
 
 
 def welcome_body(session_id, data_port, broker_id):
-    return uint(session_id, 8) + uint(data_port, 2) + string(broker_id)
+    return uint(session_id, 4) + uint(data_port, 2) + text(broker_id)
 
 
 def parse_welcome(body):
     reader = Reader(body)
-    result = reader.number(8), reader.number(2), reader.text()
+    session_id, data_port, broker_id = reader.number(4), reader.number(2), reader.text()
     reader.finish()
-    if not result[0] or not result[1] or not valid_name(result[2]):
+    if not session_id or not data_port or not valid_name(broker_id):
         raise ProtocolError("invalid WELCOME")
-    return result
+    return session_id, data_port, broker_id
 
+
+def filter_body(topic_filter):
+    """Body of SUBSCRIBE and UNSUBSCRIBE (the QoS of a SUBSCRIBE is in the header)."""
+    return text(topic_filter)
+
+
+def parse_filter(body):
+    reader = Reader(body)
+    topic_filter = reader.text()
+    reader.finish()
+    validate_topic(topic_filter, is_filter=True)
+    return topic_filter
+
+
+def error_body(reason):
+    data = reason.encode("utf-8")[:MAX_TEXT]
+    return text(data.decode("utf-8", "ignore"))
+
+
+def parse_error(body):
+    reader = Reader(body)
+    reason = reader.text()
+    reader.finish()
+    return reason
+
+
+# --- Topics ------------------------------------------------------------------
 
 def validate_topic(topic, is_filter=False):
     parts = topic.split("/")
     if not valid_name(topic) or any(not part for part in parts):
         raise ProtocolError("invalid topic")
-    # Leave room for publication fields and the largest generated reading value.
-    if len(topic.encode("utf-8")) > MAX_BODY - 23 - len(f"reading={MAX_ID}"):
-        raise ProtocolError("topic too long for an EventCast publication")
     if is_filter and parts[-1] == "*":
         if len(parts) not in (2, 3) or any("*" in p for p in parts[:-1]):
             raise ProtocolError("invalid subscription filter")
@@ -178,27 +237,7 @@ def matches(topic, topic_filter):
     return topic.startswith(topic_filter[:-1]) if topic_filter.endswith("/*") else topic == topic_filter
 
 
-def subscribe_body(topic_filter, qos):
-    return uint(qos, 1) + string(topic_filter)
-
-
-def parse_subscription(body):
-    reader = Reader(body)
-    qos, topic_filter = reader.number(1), reader.text()
-    reader.finish()
-    validate_topic(topic_filter, is_filter=True)
-    if qos not in (1, 2):
-        raise ProtocolError("QoS must be 1 or 2")
-    return topic_filter, qos
-
-
-def parse_unsubscribe(body):
-    reader = Reader(body)
-    topic_filter = reader.text()
-    reader.finish()
-    validate_topic(topic_filter, is_filter=True)
-    return topic_filter
-
+# --- EventCast bodies --------------------------------------------------------
 
 @dataclass(frozen=True)
 class Publication:
@@ -209,25 +248,25 @@ class Publication:
     payload: bytes
 
 
-def publication_body(session_id, qos, message_id, topic, payload):
-    return (uint(session_id, 8) + uint(qos, 1) + uint(message_id, 8)
-            + string(topic) + uint(len(payload), 4) + payload)
+def publication_body(session_id, message_id, topic, payload):
+    """Body of PUBLISH and DELIVER; the payload is whatever follows the topic."""
+    return uint(session_id, 4) + uint(message_id, 4) + text(topic) + payload
 
 
-def parse_publication(body):
-    reader = Reader(body)
-    session_id, qos, message_id = reader.number(8), reader.number(1), reader.number(8)
-    topic = reader.text()
-    payload = reader.take(reader.number(4))
-    reader.finish()
+def parse_publication(frame):
+    reader = Reader(frame.body)
+    session_id, message_id, topic = reader.number(4), reader.number(4), reader.text()
+    payload = reader.rest()
     validate_topic(topic)
-    if qos not in (1, 2):
-        raise ProtocolError("QoS must be 1 or 2")
-    return Publication(session_id, qos, message_id, topic, payload)
+    return Publication(session_id, frame.qos, message_id, topic, payload)
+
+
+def ack_body(session_id):
+    return uint(session_id, 4)
 
 
 def parse_ack(body):
     reader = Reader(body)
-    session_id = reader.number(8)
+    session_id = reader.number(4)
     reader.finish()
     return session_id

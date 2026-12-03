@@ -1,5 +1,7 @@
 """Single-broker routing with independent reliable UDP delivery per subscriber."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 import secrets
 import selectors
@@ -8,13 +10,11 @@ import time
 
 from config import BrokerConfig
 from protocol import (
-    Kind, Role, MAX_DATAGRAM, MAX_ID, ProtocolError, decode_datagram,
-    encode_frame, matches, parse_ack, parse_hello, parse_publication,
-    parse_subscription, parse_unsubscribe, pop_frame, publication_body,
-    string, uint, welcome_body,
+    Kind, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL, ProtocolError, ack_body,
+    decode_datagram, encode_frame, error_body, matches, parse_ack, parse_filter,
+    parse_hello, parse_publication, pop_frame, publication_body, welcome_body,
 )
 
-RETRY_INTERVAL = 0.25
 MAX_CONTROL_BUFFER = 1024 * 1024
 IO_BATCH = 64
 
@@ -188,20 +188,20 @@ class Broker:
                 if any(c.client_id == client_id or c.endpoint == endpoint
                        for c in self.sessions.values()):
                     raise ProtocolError("client ID or UDP endpoint already in use")
-                session_id = secrets.randbits(64)
+                session_id = secrets.randbits(32)
                 while not session_id or session_id in self.sessions:
-                    session_id = secrets.randbits(64)
+                    session_id = secrets.randbits(32)
                 client.role, client.endpoint, client.client_id = role, endpoint, client_id
                 client.session_id = session_id
                 self.sessions[session_id] = client
                 self._reply(client, Kind.WELCOME, frame.transmission_id,
                             welcome_body(session_id, self.config.data_port, self.broker_id))
             elif frame.kind == Kind.SUBSCRIBE and client.role == Role.SUBSCRIBER:
-                topic_filter, qos = parse_subscription(frame.body)
-                client.subscriptions[topic_filter] = qos
+                topic_filter = parse_filter(frame.body)
+                client.subscriptions[topic_filter] = frame.qos
                 self._reply(client, Kind.OK, frame.transmission_id)
             elif frame.kind == Kind.UNSUBSCRIBE and client.role == Role.SUBSCRIBER:
-                topic_filter = parse_unsubscribe(frame.body)
+                topic_filter = parse_filter(frame.body)
                 client.subscriptions.pop(topic_filter, None)
                 # Cancel retransmissions of topics with no remaining interest.
                 for txid, pending in list(client.pending.items()):
@@ -218,7 +218,7 @@ class Broker:
             else:
                 raise ProtocolError("message not allowed for this session")
         except ProtocolError as exc:
-            self._reply(client, Kind.ERROR, frame.transmission_id, string(str(exc)))
+            self._reply(client, Kind.ERROR, frame.transmission_id, error_body(str(exc)))
             if client.role is None:
                 client.closing = True
 
@@ -240,7 +240,7 @@ class Broker:
             try:
                 frame = decode_datagram(data)
                 if frame.kind == Kind.PUBLISH:
-                    publication = parse_publication(frame.body)
+                    publication = parse_publication(frame)
                     client = self.sessions.get(publication.session_id)
                     if not self._valid_sender(client, address, Role.PUBLISHER):
                         continue
@@ -280,8 +280,8 @@ class Broker:
                 txid = subscriber.next_transmission_id
                 subscriber.next_transmission_id += 1
                 packet = encode_frame(Kind.DELIVER, txid, publication_body(
-                    subscriber.session_id, qos, publication.message_id,
-                    publication.topic, publication.payload))
+                    subscriber.session_id, publication.message_id,
+                    publication.topic, publication.payload), qos)
                 subscriber.pending[txid] = Pending(packet, publication.topic, now)
                 if subscriber.waiting_since is None:
                     subscriber.waiting_since = now
@@ -290,7 +290,7 @@ class Broker:
                 publisher.seen.add(identity)
         # A publisher ACK means accepted by the broker, not all recipients finished.
         self._send_udp(encode_frame(Kind.ACK, transmission_id,
-                                   uint(publisher.session_id, 8)), publisher.endpoint)
+                                   ack_body(publisher.session_id)), publisher.endpoint)
 
     def _timers(self, now):
         for client in list(self.sessions.values()):

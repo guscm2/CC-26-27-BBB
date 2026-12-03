@@ -1,10 +1,8 @@
-# Preparação e demonstração CORE — Fases 1 e 2
+# Preparação e demonstração CORE
 
-Estado: procedimento preparado, **não executado no CORE**. O ambiente da revisão
-não dispõe de CORE/VM. tcpdump está instalado, mas não foram produzidas capturas
-nesta revisão; os testes automáticos usam localhost.
-Construir e guardar a sessão na versão de CORE instalada na VM; não se fornece um
-ficheiro de sessão dependente de uma versão que não foi possível verificar.
+Procedimento para construir a topologia do enunciado (§5.1) no CORE da VM, correr
+os ensaios e guardar logs e capturas para o relatório. Construir e guardar a sessão
+na versão de CORE instalada na VM.
 
 ## 1. Construir a topologia oficial
 
@@ -74,12 +72,18 @@ as duas cópias dos logs depois de todos terminarem; se /tmp for privado por nó
 copiar para uma diretoria comum da VM antes de comparar:
 
 ```sh
-python3 "$PROJECT/tools/check_logs.py" /tmp/tp2-pub1.log /tmp/tp2-sub1.log
+# pares "tópico message_id" de cada log, sem repetições
+awk '{print $3, $4}' /tmp/tp2-pub1.log | sort -u > /tmp/pub.ids
+awk '{print $3, $4}' /tmp/tp2-sub1.log | sort -u > /tmp/sub.ids
+wc -l < /tmp/pub.ids                 # publicações
+comm -3 /tmp/pub.ids /tmp/sub.ids    # vazio = nenhuma em falta nem inesperada
+# linhas repetidas no log do subscriber (permitidas em G1, têm de ser 0 em G2)
+awk '{print $3, $4}' /tmp/tp2-sub1.log | sort | uniq -d | wc -l
 ```
 
-Este comparador pressupõe que sub1 subscreve todos os tópicos do publisher, como
-neste cenário. Resultado: 800 publicações únicas, nenhuma em falta/inesperada.
-Em G1, mais de 800 entregas é permitido; não deduplicar o log original.
+Neste cenário sub1 subscreve o único tópico do publisher. Resultado esperado:
+800 publicações, nenhuma em falta ou inesperada. Em G1 é permitido haver mais de
+800 linhas de entrega; não deduplicar o log original.
 
 ## 3. Perdas e retransmissões
 
@@ -104,24 +108,8 @@ uma forma de restaurar integralmente as definições. Voltar a testar conectivid
 
 Esperado: conjunto de publicações entregue por completo enquanto há tempo de
 execução, retransmissões com mesmos IDs e possíveis duplicados. A perda aleatória
-pode não perder especificamente um ACK numa execução curta. Para uma prova
-determinística complementar **dentro do CORE**, usar o launcher exclusivo dos
-testes, nas mesmas consolas, em vez de run.sh:
-
-```sh
-# broker1
-TP2_TEST_LOSS=selected TP2_TEST_TRACE=/tmp/tp2-broker.trace python3 "$PROJECT/tests/loss_runner.py" broker --id broker1 --config "$PROJECT/configs/core/broker1.conf"
-# sub1
-TP2_TEST_LOSS=selected TP2_TEST_TRACE=/tmp/tp2-sub.trace python3 "$PROJECT/tests/loss_runner.py" subscriber --id sub1 --config "$PROJECT/configs/core/subscriber1.conf"
-# pub1
-TP2_TEST_LOSS=selected TP2_TEST_TRACE=/tmp/tp2-pub.trace python3 "$PROJECT/tests/loss_runner.py" publisher --id pub1 --config "$PROJECT/configs/core/publisher1.conf"
-```
-
-Este launcher suprime uma primeira tentativa de PUBLISH tx=1, DELIVER tx=1,
-ACK do broker tx=2 e ACK do subscriber tx=3. Regista tentativas e descartes nos
-traces; o restante tráfego usa sockets reais. Distinguir este ensaio de perdas
-introduzidas pela rede CORE. A execução pelo contrato run.sh deve ser demonstrada
-separadamente. Os traces são acrescentados: usar nomes novos em cada ensaio.
+pode não perder especificamente um ACK numa execução curta: repetir o ensaio ou
+aumentar a carga se for preciso mostrar esse caso na captura.
 
 ## 4. SIGSTOP/SIGCONT e evict_after=5
 
@@ -165,9 +153,11 @@ Não há dissector personalizado: usar Follow TCP Stream e os bytes descritos em
 `docs/protocol.md`; uma mensagem TCP pode atravessar vários segmentos.
 
 - HELLO (tipo 1), WELCOME (2) completo antes do primeiro UDP do cliente;
-  porta 7311 nos dois bytes após os oito bytes de sessão do WELCOME.
-- SUBSCRIBE (3) e OK (5); PUBLISH (16), DELIVER (17), ACK (18).
-- Cabeçalho comum (15 B): `43 43`, tipo no offset 2, tamanho no 3, txid no 7.
+  porta 7311 (`1c 8f`) nos dois bytes após os quatro bytes de sessão do WELCOME.
+- SUBSCRIBE (3) e OK (5); PUBLISH (8), DELIVER (9), ACK (10).
+- Cabeçalho comum (7 B): byte 0 = tipo e qos (`88` PUBLISH G2, `84` PUBLISH G1,
+  `a0` ACK), bytes 1–2 = comprimento do corpo, bytes 3–6 = transmission_id.
+  Ver os exemplos byte a byte em [protocol.md](protocol.md).
 - Session ID muda no salto do broker; tópico/message_id permanecem iguais.
 - Repetições a aproximadamente 250 ms, ACK associado ao txid correto,
   várias publicações antes de terminar a confirmação de todas.
