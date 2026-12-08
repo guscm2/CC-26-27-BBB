@@ -1,8 +1,17 @@
-"""Single-broker routing with independent reliable UDP delivery per subscriber."""
+"""Broker: sessions, subscriptions, reliable per-destination delivery and peer brokers.
+
+Neighbour brokers (phase 4) are joined by flooding: every publication accepted
+by this broker is forwarded as PUBLISH to every neighbour except the one it came
+from (split horizon), with the same per-destination ACKs, retransmissions and
+eviction used for subscribers. Subscriptions never leave the broker where they
+were made: each broker delivers to its own subscribers by their filters.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
+import ipaddress
 import secrets
 import selectors
 import socket
@@ -11,10 +20,15 @@ import time
 from config import BrokerConfig
 from protocol import (
     IO_BATCH, Kind, MAX_CONTROL_BUFFER, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL,
-    ProtocolError, ack_packet, decode_datagram, encode_control, error_body, matches,
-    parse_filter, parse_hello, parse_publication, pop_control_frame, publication_packet,
-    welcome_body,
+    ProtocolError, ack_packet, decode_datagram, encode_control, error_body,
+    hello_body, matches, parse_filter, parse_hello, parse_publication, parse_welcome,
+    pop_control_frame, publication_packet, welcome_body,
 )
+
+PEER_RETRY = 0.1             # seconds between attempts to (re)connect to a neighbour
+PEER_HELLO_ID = 1            # transmission_id of the HELLO a broker sends to a neighbour
+RECEIVERS = (Role.SUBSCRIBER, Role.BROKER)   # sessions that receive publications
+SENDERS = (Role.PUBLISHER, Role.BROKER)      # sessions that send publications
 
 
 @dataclass
@@ -26,27 +40,33 @@ class Pending:
 
 @dataclass
 class Client:
+    """One SubControl connection: a publisher, a subscriber or a neighbour broker."""
     sock: socket.socket
-    address: tuple
+    address: tuple                       # TCP address of the other side
     incoming: bytearray = field(default_factory=bytearray)
     outgoing: bytearray = field(default_factory=bytearray)
     role: Role | None = None
     client_id: str = ""
     session_id: int = 0
-    endpoint: tuple | None = None
+    endpoint: tuple | None = None        # UDP address of the other side
     ready: bool = False
     closing: bool = False
-    subscriptions: dict = field(default_factory=dict)
-    pending: dict = field(default_factory=dict)
-    seen: set = field(default_factory=set)
+    subscriptions: dict = field(default_factory=dict)   # filter -> qos wanted by it
+    pending: dict = field(default_factory=dict)         # txid -> Pending sent to it
+    seen: set = field(default_factory=set)              # G2 identities received from it
     waiting_since: float | None = None
     next_transmission_id: int = 1
+    # Neighbour brokers only.
+    peer: tuple | None = None            # configured control address (if we dialled it)
+    connecting: bool = False             # our TCP connect still in progress
+
+
+def _order(address, port):
+    return int(ipaddress.IPv4Address(address)), port
 
 
 class Broker:
     def __init__(self, broker_id: str, config: BrokerConfig):
-        if config.peers:
-            raise ValueError("peer connections belong to phase 4 and are not implemented")
         self.broker_id = broker_id
         self.config = config
         self.selector = selectors.DefaultSelector()
@@ -55,6 +75,11 @@ class Broker:
         self.running = False
         self.listener = None
         self.udp = None
+        # Of two neighbours, the one with the lower (IP, control port) opens the session.
+        me = _order(config.bind, config.control_port)
+        self.peer_ips = {address for address, _ in config.peers}
+        self.to_dial = {peer: 0.0 for peer in config.peers if me < _order(*peer)}
+        self.dialled = {}                # configured peer -> Client while connecting/connected
 
     def run(self):
         deadline = time.monotonic() + self.config.duration
@@ -74,6 +99,7 @@ class Broker:
                 now = time.monotonic()
                 if now >= deadline:
                     break
+                self._dial_peers(now)
                 self._timers(now)
                 # Bounded reads prevent a busy client starving other sessions.
                 for key, mask in self.selector.select(min(0.05, deadline - now)):
@@ -98,6 +124,8 @@ class Broker:
             if sock is not None:
                 sock.close()
 
+    # --- Connections -----------------------------------------------------------
+
     def _accept(self):
         for _ in range(IO_BATCH):
             try:
@@ -109,12 +137,34 @@ class Broker:
             self.clients[sock] = client
             self.selector.register(sock, selectors.EVENT_READ, client)
 
+    def _dial_peers(self, now):
+        """Open (or reopen) the sessions this broker is responsible for starting."""
+        for peer, retry_at in self.to_dial.items():
+            if peer in self.dialled or now < retry_at:
+                continue
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setblocking(False)
+            try:
+                sock.bind((self.config.bind, 0))      # source address = our own address
+                result = sock.connect_ex(peer)
+            except OSError:
+                result = errno.ECONNREFUSED
+            if result not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                sock.close()
+                self.to_dial[peer] = now + PEER_RETRY
+                continue
+            link = Client(sock, peer, role=Role.BROKER, peer=peer, connecting=True)
+            self.clients[sock] = link
+            self.dialled[peer] = link
+            self.selector.register(sock, selectors.EVENT_WRITE, link)
+
     def _disconnect(self, client):
         if client.sock not in self.clients:
             return
         self.selector.unregister(client.sock)
         del self.clients[client.sock]
-        self.sessions.pop(client.session_id, None)
+        if self.sessions.get(client.session_id) is client:
+            del self.sessions[client.session_id]
         client.ready = False
         client.closing = True
         client.waiting_since = None
@@ -122,6 +172,10 @@ class Broker:
         client.seen.clear()
         client.subscriptions.clear()
         client.sock.close()
+        if client.peer is not None:
+            # We started this session, so we are the one who reopens it.
+            self.dialled.pop(client.peer, None)
+            self.to_dial[client.peer] = time.monotonic() + PEER_RETRY
 
     def _interest(self, client):
         if client.sock in self.clients:
@@ -130,17 +184,28 @@ class Broker:
                 mask |= selectors.EVENT_WRITE
             self.selector.modify(client.sock, mask, client)
 
-    def _reply(self, client, kind, transmission_id, body=b""):
-        client.outgoing.extend(encode_control(kind, transmission_id, body))
+    def _queue(self, client, data):
+        client.outgoing.extend(data)
         if len(client.outgoing) > MAX_CONTROL_BUFFER:
             self._disconnect(client)
         else:
             self._interest(client)
 
+    def _reply(self, client, kind, transmission_id, body=b""):
+        self._queue(client, encode_control(kind, transmission_id, body))
+
     def _control_io(self, client, mask):
         if client.sock not in self.clients:
             return
         try:
+            if client.connecting:
+                if client.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    self._disconnect(client)
+                    return
+                client.connecting = False
+                self._queue(client, encode_control(Kind.HELLO, PEER_HELLO_ID, hello_body(
+                    Role.BROKER, self.config.data_port, self.broker_id)))
+                return
             if mask & selectors.EVENT_READ and not client.closing:
                 try:
                     data = client.sock.recv(65536)
@@ -169,19 +234,24 @@ class Broker:
                         self._disconnect(client)
                         return
                     # WELCOME has actually been written before UDP is accepted.
-                    client.ready = client.role is not None
+                    client.ready = client.role is not None and client.session_id != 0
                 self._interest(client)
         except (OSError, ProtocolError):
             self._disconnect(client)
 
+    # --- SubControl --------------------------------------------------------------
+
     def _control_message(self, client, frame):
+        if frame.kind in (Kind.WELCOME, Kind.OK, Kind.ERROR):
+            self._peer_welcome(client, frame)    # replies are never answered
+            return
         try:
             if client.role is None:
                 if frame.kind != Kind.HELLO:
                     raise ProtocolError("HELLO must be the first message")
                 role, port, client_id = parse_hello(frame.body)
-                if role == Role.BROKER:
-                    raise ProtocolError("peer sessions are not implemented")
+                if role == Role.BROKER and client.address[0] not in self.peer_ips:
+                    raise ProtocolError("not a configured peer")
                 endpoint = (client.address[0], port)
                 if any(c.client_id == client_id or c.endpoint == endpoint
                        for c in self.sessions.values()):
@@ -212,6 +282,7 @@ class Broker:
                 client.closing = True
                 client.ready = False
                 client.pending.clear()
+                client.subscriptions.clear()
                 self._reply(client, Kind.OK, frame.transmission_id)
             else:
                 raise ProtocolError("message not allowed for this session")
@@ -219,6 +290,24 @@ class Broker:
             self._reply(client, Kind.ERROR, frame.transmission_id, error_body(str(exc)))
             if client.role is None:
                 client.closing = True
+
+    def _peer_welcome(self, link, frame):
+        """WELCOME to the HELLO this broker sent to a neighbour; anything else closes it."""
+        try:
+            if (link.peer is None or link.session_id != 0 or frame.kind != Kind.WELCOME
+                    or frame.transmission_id != PEER_HELLO_ID):
+                raise ProtocolError("unexpected reply")
+            session_id, data_port, broker_id = parse_welcome(frame.body)
+            if session_id in self.sessions:
+                raise ProtocolError("session ID already in use here")   # reconnect
+            link.session_id, link.client_id = session_id, broker_id
+            link.endpoint = (link.address[0], data_port)
+            self.sessions[session_id] = link
+            link.ready = True
+        except ProtocolError:
+            self._disconnect(link)
+
+    # --- EventCast ---------------------------------------------------------------
 
     def _send_udp(self, packet, endpoint):
         try:
@@ -238,11 +327,11 @@ class Broker:
                 # The session_id in the EventCast header finds the sender's session.
                 client = self.sessions.get(frame.session_id)
                 if frame.kind == Kind.PUBLISH:
-                    if not self._valid_sender(client, address, Role.PUBLISHER):
+                    if not self._valid_sender(client, address, SENDERS):
                         continue
                     self._publish(client, frame.transmission_id, parse_publication(frame))
                 elif frame.kind == Kind.ACK:
-                    if not self._valid_sender(client, address, Role.SUBSCRIBER):
+                    if not self._valid_sender(client, address, RECEIVERS):
                         continue
                     if frame.transmission_id in client.pending:
                         del client.pending[frame.transmission_id]
@@ -252,39 +341,46 @@ class Broker:
                 continue
 
     @staticmethod
-    def _valid_sender(client, address, role):
+    def _valid_sender(client, address, roles):
         return (client is not None and client.ready and not client.closing
-                and client.role == role and client.endpoint == address)
+                and client.role in roles and client.endpoint == address)
 
-    def _publish(self, publisher, transmission_id, publication):
+    def _publish(self, sender, transmission_id, publication):
+        """Deliver to matching local subscribers and flood to the other neighbours."""
         identity = (publication.topic, publication.message_id)
-        if publication.qos == 1 or identity not in publisher.seen:
+        if publication.qos == 1 or identity not in sender.seen:
             now = time.monotonic()
-            for subscriber in list(self.sessions.values()):
-                if subscriber.role != Role.SUBSCRIBER or not subscriber.ready or subscriber.closing:
+            for dest in list(self.sessions.values()):
+                # Never back to where it came from (split horizon).
+                if (dest is sender or dest.role not in RECEIVERS
+                        or not dest.ready or dest.closing):
                     continue
-                guarantees = [qos for topic_filter, qos in subscriber.subscriptions.items()
-                              if matches(publication.topic, topic_filter)]
-                if not guarantees:
-                    continue
-                if subscriber.next_transmission_id > MAX_ID:
+                if dest.role == Role.BROKER:
+                    # Flooding: a neighbour gets everything, with the flow's guarantee.
+                    qos, kind = publication.qos, Kind.PUBLISH
+                else:
+                    guarantees = [qos for topic_filter, qos in dest.subscriptions.items()
+                                  if matches(publication.topic, topic_filter)]
+                    if not guarantees:
+                        continue
+                    qos, kind = min(publication.qos, max(guarantees)), Kind.DELIVER
+                if dest.next_transmission_id > MAX_ID:
                     # No ID reuse while an old ACK might still arrive.
-                    self._disconnect(subscriber)
+                    self._disconnect(dest)
                     continue
-                qos = min(publication.qos, max(guarantees))
-                txid = subscriber.next_transmission_id
-                subscriber.next_transmission_id += 1
+                txid = dest.next_transmission_id
+                dest.next_transmission_id += 1
                 packet = publication_packet(
-                    Kind.DELIVER, txid, subscriber.session_id, qos,
+                    kind, txid, dest.session_id, qos,
                     publication.message_id, publication.topic, publication.payload)
-                subscriber.pending[txid] = Pending(packet, publication.topic, now)
-                if subscriber.waiting_since is None:
-                    subscriber.waiting_since = now
-                self._send_udp(packet, subscriber.endpoint)
+                dest.pending[txid] = Pending(packet, publication.topic, now)
+                if dest.waiting_since is None:
+                    dest.waiting_since = now
+                self._send_udp(packet, dest.endpoint)
             if publication.qos == 2:
-                publisher.seen.add(identity)
-        # A publisher ACK means accepted by the broker, not all recipients finished.
-        self._send_udp(ack_packet(transmission_id, publisher.session_id), publisher.endpoint)
+                sender.seen.add(identity)
+        # The ACK means accepted by this broker, not that every recipient has it.
+        self._send_udp(ack_packet(transmission_id, sender.session_id), sender.endpoint)
 
     def _timers(self, now):
         for client in list(self.sessions.values()):

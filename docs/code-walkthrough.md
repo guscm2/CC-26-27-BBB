@@ -8,7 +8,7 @@ linhas sem impacto no fluxo explicado.
 
 ## 1. Arquitetura
 
-O sistema é um *publish/subscribe* de broker único. Cada papel é um processo
+O sistema é um *publish/subscribe* com um ou mais brokers. Cada papel é um processo
 Python independente e usa sockets não bloqueantes com `selectors`; não há threads.
 
 ```text
@@ -53,14 +53,9 @@ process = implementation(args.id, load_config(args.config))
 process.run()
 ```
 
-O broker é o único ponto de encaminhamento. Não há comunicação direta entre
-publisher e subscriber, nem entre brokers: uma configuração com `peer` é
-explicitamente recusada.
-
-```python
-if config.peers:
-    raise ValueError("peer connections belong to phase 4 and are not implemented")
-```
+O broker é o ponto de encaminhamento. Não há comunicação direta entre publisher
+e subscriber. Na Fase 4, cada broker liga-se aos vizinhos dados pelas chaves
+`peer` e reencaminha publicações para eles (secção 11).
 
 ## 2. Representação binária: dois cabeçalhos
 
@@ -209,8 +204,8 @@ if client.role is None:
     if frame.kind != Kind.HELLO:
         raise ProtocolError("HELLO must be the first message")
     role, port, client_id = parse_hello(frame.body)
-    if role == Role.BROKER:
-        raise ProtocolError("peer sessions are not implemented")
+    if role == Role.BROKER and client.address[0] not in self.peer_ips:
+        raise ProtocolError("not a configured peer")
     endpoint = (client.address[0], port)
 ```
 
@@ -653,7 +648,55 @@ aceites. Esta separação entre ligação e sessão impede dados durante o *hand
   transmissão nem renovam o prazo de evicção.
 - A validação de origem IP/porto e `session_id` reduz tráfego inválido, mas não
   substitui autenticação, integridade criptográfica ou suporte NAT.
-- Ligações `peer` e encaminhamento entre brokers não estão implementados.
+- Quando a sessão com um vizinho cai, as publicações pendentes para ele perdem-se;
+  as seguintes voltam a passar quando a sessão é refeita.
+
+## 11. Vários brokers (Fase 4)
+
+O formato não muda: entre brokers usam-se as mesmas mensagens. Um vizinho é um
+`Client` com `role = Role.BROKER`, e o broker trata-o **como um subscriber que quer
+tudo**: recebe todas as publicações, menos as que vieram dele próprio (*flooding*
+com *split horizon*).
+
+**Quem abre a sessão.** Dos dois vizinhos, o de `(IP, porta de controlo)` menor:
+
+```python
+me = _order(config.bind, config.control_port)
+self.to_dial = {peer: 0.0 for peer in config.peers if me < _order(*peer)}
+```
+
+`_dial_peers` liga-se a esses vizinhos (de novo a cada 100 ms se falhar ou cair) e,
+quando a ligação TCP fica pronta, envia HELLO com role 3 (`transmission_id` 1). O
+WELCOME do vizinho é tratado em `_peer_welcome`, que guarda o `session_id` e a porta
+de dados dele. Do outro lado, o HELLO com role 3 só é aceite vindo do IP de um
+`peer` configurado. SUBSCRIBE/UNSUBSCRIBE só são aceites de subscribers: as
+subscrições nunca saem do broker onde foram feitas.
+
+**Reencaminhamento (flooding).** `_publish` percorre subscribers **e** vizinhos. Um
+vizinho recebe sempre a publicação, com a garantia do fluxo; um subscriber só a
+recebe se tiver um filtro que corresponda:
+
+```python
+if dest is sender or dest.role not in RECEIVERS or not dest.ready or dest.closing:
+    continue                                   # nunca de volta (split horizon)
+if dest.role == Role.BROKER:
+    qos, kind = publication.qos, Kind.PUBLISH  # flooding: o vizinho recebe tudo
+else:
+    guarantees = [qos for topic_filter, qos in dest.subscriptions.items()
+                  if matches(publication.topic, topic_filter)]
+    if not guarantees:
+        continue
+    qos, kind = min(publication.qos, max(guarantees)), Kind.DELIVER
+```
+
+Pendentes, retransmissão, ACK e expulsão são os mesmos de um subscriber. Quando a
+sessão com um vizinho cai, `_disconnect` descarta os pendentes dele e, se fomos nós
+a abrir a sessão, agenda uma nova tentativa; não há estado a ressincronizar.
+
+Como os brokers estão em linha, o *split horizon* chega para cada publicação
+atravessar cada ligação uma só vez. A alternativa, propagar subscrições entre
+brokers para só enviar onde há interesse, poupa dados mas acrescenta controlo e
+complexidade (ver [protocol.md §9.6](protocol.md)).
 
 Os ensaios na topologia CORE, com perdas e capturas, estão descritos em
 [core.md](core.md).

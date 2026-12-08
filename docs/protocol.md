@@ -112,7 +112,7 @@ ou um tipo SubControl (1–7) a chegar por UDP, é rejeitado.
 
 **Leitura rápida do 1.º byte em hexadecimal:** o 1.º algarismo é o tipo; o 2.º é
 `4` para G1, `8` para G2 e `0` sem qos (porque `01 00` = 4 e `10 00` = 8).
-Os valores 0 e 11–15 do tipo estão livres (reservados para a Fase 4).
+Os valores 0 e 11–15 do tipo estão livres (a Fase 4 não precisou de tipos novos).
 
 No código:
 
@@ -205,7 +205,7 @@ Cabeçalho SubControl (7 B) seguido do corpo:
 | ERROR | motivo (texto) |
 | BYE | vazio |
 
-Roles: publisher = 1, subscriber = 2, broker = 3 (reservado para a Fase 4).
+Roles: publisher = 1, subscriber = 2, broker = 3 (um broker vizinho, secção 9).
 
 ### Mensagens EventCast (UDP)
 
@@ -451,3 +451,109 @@ confirma, para o broker parar de retransmitir). Uma publicação que corresponda
 vários filtros do mesmo subscriber é entregue uma vez, com
 `qos = min(qos do fluxo, maior qos dos filtros)`. O subscriber faz `flush` do log
 antes de enviar o ACK.
+
+## 9. Vários brokers (Fase 4)
+
+Os brokers ligam-se aos vizinhos dados pelas chaves `peer`, e só a esses. Entre
+brokers correm **os mesmos dois protocolos, com as mesmas mensagens**: não há tipos
+novos nem alterações ao cabeçalho. O que muda é o papel da sessão (role = 3).
+
+```text
+pub ──► broker1 ═════► broker2 ═════► broker3 ──► sub
+          (b1 inicia)     (b2 inicia)
+```
+
+### 9.1 Sessão entre vizinhos
+
+- **Quem inicia:** dos dois vizinhos, o de `(IP, porta de controlo)` menor. O outro
+  espera. Cada broker decide sozinho com a sua configuração, e nunca há duas
+  sessões entre os mesmos dois brokers. No CORE: broker1 → broker2 e broker2 → broker3.
+- O que inicia liga-se por TCP ao `peer` (a partir do seu `bind`) **como um cliente**
+  e envia **HELLO** com role = 3, a sua porta de dados e o seu `--id`. O outro
+  responde **WELCOME** com o `session_id` e a sua porta de dados. Assim cada um
+  fica a saber a porta UDP do outro.
+- Um HELLO com role = 3 só é aceite se vier do IP de um `peer` configurado.
+- A sessão serve os dois sentidos: os datagramas EventCast entre os dois levam esse
+  `session_id`, e só são aceites vindos do IP/porta de dados do vizinho.
+- Se a ligação falhar ou cair, o broker que inicia volta a tentar a cada 100 ms,
+  até ao fim de `duration`.
+
+### 9.2 O que os brokers trocam
+
+| Mensagem | Numa sessão entre brokers quer dizer |
+| --- | --- |
+| HELLO (role 3) / WELCOME | abrir a sessão e trocar portas de dados |
+| PUBLISH | uma publicação reencaminhada para o vizinho |
+| ACK | confirma esse PUBLISH (salto a salto) |
+
+As subscrições **não saem do broker onde foram feitas**: um broker não envia
+SUBSCRIBE/UNSUBSCRIBE aos vizinhos e recusa-os (ERROR) se um vizinho os enviar.
+
+### 9.3 Encaminhamento: flooding com *split horizon*
+
+Cada publicação que um broker aceita (de um publisher ou de um vizinho) é:
+
+1. entregue aos **seus** subscribers com um filtro que corresponda ao tópico
+   (DELIVER, exatamente como nas Fases 1–3);
+2. enviada como **PUBLISH a todos os vizinhos, exceto àquele de onde veio**
+   (*split horizon*).
+
+Sem a exceção do passo 2, broker1 e broker2 devolviam um ao outro cada publicação,
+indefinidamente. Como os brokers estão ligados **em linha** (sem ciclos), o
+*split horizon* chega para cada publicação atravessar cada ligação **uma única vez**.
+
+Exemplo: um publisher do broker1 publica `north/station7/temperature`.
+
+```text
+pub ─PUBLISH─► broker1 ─PUBLISH─► broker2 ─PUBLISH─► broker3 ─DELIVER─► sub (north/*)
+pub ◄── ACK ── broker1 ◄── ACK ── broker2 ◄── ACK ── broker3 ◄── ACK ──── sub
+```
+
+Cada broker entrega aos seus subscribers interessados e passa ao vizinho seguinte;
+o broker3 não tem mais vizinhos, por isso pára aí. Uma subscrição feita a meio da
+execução, num broker distante, passa a receber logo a partir daí: as publicações já
+chegam a todos os brokers, basta o filtro existir no broker local.
+
+**Tabela de encaminhamento:** não é precisa. O "próximo salto" de uma publicação é
+sempre "todos os vizinhos menos o de onde veio"; só os filtros dos subscribers
+locais são consultados (o mesmo dicionário `filtro → qos` das Fases 1–3).
+
+### 9.4 Fiabilidade entre brokers
+
+- Cada vizinho tem o seu contador de `transmission_id`, os seus pendentes, a sua
+  retransmissão a cada 250 ms e o seu ACK, **exatamente como um subscriber**: entre
+  brokers as publicações viajam sempre de forma fiável;
+- o `message_id`, o tópico e o payload seguem inalterados; o `session_id` e o
+  `transmission_id` são os do salto;
+- **garantia entre brokers:** a do fluxo (G1 segue como G1, G2 como G2). Cada
+  broker aplica depois, aos seus subscribers, `min(qos do fluxo, maior qos dos filtros)`;
+- **G2 em vários saltos:** um broker não reencaminha repetições de um PUBLISH G2
+  (mesmo tópico e `message_id`) vindas do mesmo emissor, e responde-lhes só com ACK.
+  O subscriber final elimina qualquer duplicado que ainda chegue.
+
+### 9.5 Vizinho que deixa de confirmar
+
+Igual a um subscriber: ao fim de `evict_after` segundos sem ACKs, havendo pendentes,
+a sessão é fechada e descartam-se os pendentes desse vizinho. O broker que tinha
+iniciado a sessão volta a ligar-se (a cada 100 ms); assim que o WELCOME chega, as
+novas publicações voltam a passar. As publicações que estavam pendentes para esse
+vizinho perdem-se. Como não há subscrições propagadas, não há nada a ressincronizar.
+
+### 9.6 Custo de cada ligação
+
+- **Dados:** cada publicação atravessa **todas** as ligações da linha, haja ou não
+  interessados do outro lado: na linha de três brokers, 2 PUBLISH e 2 ACK por
+  publicação (mais as retransmissões, se houver perdas).
+- **Controlo:** só o HELLO/WELCOME de cada sessão; as subscrições não geram tráfego
+  entre brokers.
+- **Alternativa (propagação de subscrições):** cada broker anunciaria aos vizinhos os
+  filtros pedidos do seu lado (SUBSCRIBE/UNSUBSCRIBE entre brokers) e só enviaria uma
+  publicação para onde houvesse interesse. Poupa dados quando há tópicos sem
+  interessados, mas cada subscrição passa a viajar entre brokers (custo de controlo)
+  e é mais complexa. Escolhemos o flooding por ser simples e correto; a propagação
+  compensaria quando muitas publicações não têm interessados do outro lado, e deixa
+  de compensar quando quase todos os tópicos são pedidos em todo o lado ou quando as
+  subscrições mudam mais depressa do que chegam publicações.
+- **Limite:** o *split horizon* só evita repetições porque a topologia é uma linha.
+  Com um ciclo de brokers, seria preciso descartar publicações já vistas por
+  (`tópico`, `message_id`) vindas de qualquer vizinho.

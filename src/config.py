@@ -1,4 +1,4 @@
-"""Configuration for the single-broker implementation."""
+"""Configuration files of the three roles (format fixed by the assignment, §5.2)."""
 
 from __future__ import annotations
 

@@ -36,5 +36,6 @@ arquivo noutra diretoria e lançando os três papéis a partir daí.
 ## Estado
 
 Fases 1 a 3 implementadas (sessão, G1 e G2 com perdas, expulsão, fan-out,
-filtros sobrepostos, ações `at`). As ligações entre brokers (`peer`) são da
-Fase 4: a chave é lida e validada, mas o broker ainda recusa uma lista não vazia.
+filtros sobrepostos, ações `at`) e Fase 4 (brokers vizinhos ligados por `peer`,
+com flooding e split horizon). Configurações para o CORE em `configs/core/`
+(`fase3/` e `fase4/`).

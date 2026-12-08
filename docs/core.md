@@ -8,7 +8,8 @@ na versão de CORE instalada na VM.
 
 Criar 4 nós router (r1–r4), 5 switches (sw1–sw5), 3 PC publishers,
 6 PC subscribers e 3 PC brokers. Usar os serviços por omissão dos routers,
-incluindo OSPF. Nas Fases 1 a 3 só broker1 executa a aplicação; manter toda a topologia.
+incluindo OSPF. Nas Fases 1 a 3 só broker1 executa a aplicação; na Fase 4 correm os
+três brokers. Manter sempre toda a topologia.
 
 | Switch / ligação | Nós e endereços /24 |
 | --- | --- |
@@ -240,3 +241,152 @@ Este cenário foi corrido em localhost com estas mesmas configurações (só os
 endereços e os caminhos dos logs trocados), com 10 % de perda em todos os processos
 e SIGSTOP de 3 s no sub6: todos os subscribers receberam exatamente o esperado e
 não houve duplicados em G2. Não substitui o ensaio no CORE.
+
+## 7. Fase 4 — três brokers
+
+As configurações estão em `configs/core/fase4/`. Os brokers formam a linha
+broker1 — broker2 — broker3 através das chaves `peer`; pela regra do protocolo
+(o de IP menor abre a sessão), o broker1 liga-se ao broker2 e o broker2 ao broker3.
+
+| Nó | Configuração | Liga-se a | O que faz |
+| --- | --- | --- | --- |
+| broker1 (10.0.3.20) | `broker1.conf` | — | `peer` = broker2 |
+| broker2 (10.0.4.20) | `broker2.conf` | — | `peer` = broker1 e broker3 |
+| broker3 (10.0.5.20) | `broker3.conf` | — | `peer` = broker2 |
+| pub1 | `publisher1.conf` | broker1 | `north/station7/temperature`, G1, 400 a 20/s |
+| pub2 | `publisher2.conf` | broker1 | `north/station7/humidity`, G2, 400 a 20/s |
+| pub3 | `publisher3.conf` | broker3 | `south/station1/particles`, G2, 200 a 10/s |
+| sub1 | `subscriber1.conf` | broker3 | `north/*` G2 — a dois brokers de distância |
+| sub2 | `subscriber2.conf` | broker3 | `east/*`; `at = 12` subscreve a humidade, `at = 18` cancela |
+| sub3 | `subscriber3.conf` | broker2 | temperatura G1 — subscriber no broker do meio |
+| sub4 | `subscriber4.conf` | broker1 | `south/*` G2 — sentido inverso, recebe do broker3 |
+
+Ordem: capturas, os três brokers, os subscribers e por fim os publishers. Os
+brokers podem arrancar por qualquer ordem: quem abre a sessão volta a tentar a cada
+100 ms até o vizinho responder.
+
+### Resultado esperado
+
+| Subscriber | Publicações únicas | Duplicados no log |
+| --- | --- | --- |
+| sub1 | 800 (temperatura e humidade, vindas do broker1) | só de temperatura (G1) |
+| sub2 | só humidade publicada entre ~12 e ~18 s do seu arranque (≈ 120) | nenhum |
+| sub3 | 400 (temperatura) | permitidos (G1) |
+| sub4 | 200 (partículas, vindas do broker3) | nenhum (G2) |
+
+Para cada um, comparar com os logs dos publishers como na secção 6.
+
+### Ensaios
+
+1. **Baseline** e **10 % de perda** nas ligações L2 e L3 (entre os brokers).
+2. **Subscrição tardia:** verificar que o sub2 só recebe humidade na janela das ações
+   `at`, embora o publisher esteja no broker1, a dois brokers de distância.
+3. **Falha do broker do meio:** SIGSTOP ao broker2 durante 2 s (recupera tudo) e
+   durante 8 s (as sessões com ele são fechadas por falta de ACKs e as publicações
+   pendentes para ele perdem-se; ao retomar, o broker1 volta a ligar-se e as
+   publicações seguintes voltam a chegar).
+
+### Medir o custo de cada ligação (relatório, §8.2)
+
+Capturar em cada broker e contar, por par de brokers, os datagramas e os pacotes de
+controlo:
+
+```sh
+# no broker2: tudo o que passa nas suas duas ligações entre brokers
+tcpdump -i any -nn -w /tmp/tp2-b2.pcap 'host 10.0.3.20 or host 10.0.5.20'
+# depois, por ligação e por plano
+tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.3.20' | wc -l   # dados broker1 ↔ broker2
+tcpdump -nn -r /tmp/tp2-b2.pcap 'tcp and host 10.0.3.20' | wc -l   # controlo broker1 ↔ broker2
+tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.5.20' | wc -l   # dados broker2 ↔ broker3
+```
+
+**Tráfego esperado com flooding:** cada publicação atravessa **todas** as ligações
+da linha, uma vez em cada, haja ou não interessados do outro lado. Neste cenário,
+sem perdas: broker1 → broker2 e broker2 → broker3 levam 800 PUBLISH cada
+(temperatura e humidade); broker3 → broker2 e broker2 → broker1 levam 200
+(partículas); cada PUBLISH tem o seu ACK. No controlo, entre brokers, só há o
+HELLO/WELCOME de cada sessão: as subscrições não saem do broker onde foram feitas.
+Com perdas, a diferença são as retransmissões.
+
+Neste cenário o flooding coincide com o mínimo necessário, porque todos os tópicos
+publicados têm interessados do outro lado de cada ligação. Para mostrar o custo do
+flooding, basta acrescentar um publisher de um tópico que ninguém subscreve (por
+exemplo `west/station1/wind` no broker1): as suas publicações atravessam na mesma
+as duas ligações até ao broker3.
+
+O flooding foi testado em localhost com três brokers em linha (endereços e portas
+trocados), com 10 % de perda em todos os processos e com o broker do meio parado
+8 s: todos os subscribers receberam o esperado, sem duplicados em G2, e cada
+publicação atravessou cada ligação uma vez. Não substitui o ensaio no CORE.
+
+## 7. Fase 4 — três brokers
+
+As configurações estão em `configs/core/fase4/`. Os brokers formam a linha
+broker1 — broker2 — broker3 através das chaves `peer`; pela regra do protocolo
+(o de IP menor abre a sessão), o broker1 liga-se ao broker2 e o broker2 ao broker3.
+
+| Nó | Configuração | Liga-se a | O que faz |
+| --- | --- | --- | --- |
+| broker1 (10.0.3.20) | `broker1.conf` | — | `peer` = broker2 |
+| broker2 (10.0.4.20) | `broker2.conf` | — | `peer` = broker1 e broker3 |
+| broker3 (10.0.5.20) | `broker3.conf` | — | `peer` = broker2 |
+| pub1 | `publisher1.conf` | broker1 | `north/station7/temperature`, G1, 400 a 20/s |
+| pub2 | `publisher2.conf` | broker1 | `north/station7/humidity`, G2, 400 a 20/s |
+| pub3 | `publisher3.conf` | broker3 | `south/station1/particles`, G2, 200 a 10/s |
+| sub1 | `subscriber1.conf` | broker3 | `north/*` G2 — a dois brokers de distância |
+| sub2 | `subscriber2.conf` | broker3 | `east/*`; `at = 12` subscreve a humidade, `at = 18` cancela |
+| sub3 | `subscriber3.conf` | broker2 | temperatura G1 — subscriber no broker do meio |
+| sub4 | `subscriber4.conf` | broker1 | `south/*` G2 — sentido inverso, recebe do broker3 |
+
+Ordem: capturas, os três brokers, os subscribers e por fim os publishers. Os
+brokers podem arrancar por qualquer ordem: quem abre a sessão volta a tentar a cada
+100 ms até o vizinho responder.
+
+### Resultado esperado
+
+| Subscriber | Publicações únicas | Duplicados no log |
+| --- | --- | --- |
+| sub1 | 800 (temperatura e humidade, vindas do broker1) | só de temperatura (G1) |
+| sub2 | só humidade publicada entre ~12 e ~18 s do seu arranque (≈ 120) | nenhum |
+| sub3 | 400 (temperatura) | permitidos (G1) |
+| sub4 | 200 (partículas, vindas do broker3) | nenhum (G2) |
+
+Para cada um, comparar com os logs dos publishers como na secção 6.
+
+### Ensaios
+
+1. **Baseline** e **10 % de perda** nas ligações L2 e L3 (entre os brokers).
+2. **Subscrição tardia:** verificar que o sub2 só recebe humidade na janela das ações
+   `at`, embora o publisher esteja no broker1, a dois brokers de distância.
+3. **Falha do broker do meio:** SIGSTOP ao broker2 durante 2 s (recupera tudo) e
+   durante 8 s (as sessões com ele são fechadas por falta de ACKs e as publicações
+   pendentes para ele perdem-se; ao retomar, o broker1 volta a ligar-se e as
+   publicações seguintes voltam a chegar).
+
+### Medir o custo de cada ligação (relatório, §8.2)
+
+Capturar em cada broker e contar, por par de brokers, os datagramas e os pacotes de
+controlo:
+
+```sh
+# no broker2: tudo o que passa nas suas duas ligações entre brokers
+tcpdump -i any -nn -w /tmp/tp2-b2.pcap 'host 10.0.3.20 or host 10.0.5.20'
+# depois, por ligação e por plano
+tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.3.20' | wc -l   # dados broker1 ↔ broker2
+tcpdump -nn -r /tmp/tp2-b2.pcap 'tcp and host 10.0.3.20' | wc -l   # controlo broker1 ↔ broker2
+tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.5.20' | wc -l   # dados broker2 ↔ broker3
+```
+
+**Mínimo necessário:** uma publicação só tem de atravessar uma ligação se do outro
+lado houver um subscriber interessado. Neste cenário, sem perdas: broker1 → broker2
+leva 800 PUBLISH (temperatura para o sub3 e para o sub1, humidade para o sub1 e o
+sub2); broker2 → broker3 leva 800; broker3 → broker2 → broker1 leva 200 (partículas
+para o sub4); cada PUBLISH tem o seu ACK. O controlo é um SUBSCRIBE e um OK por filtro
+e por ligação, mais um UNSUBSCRIBE e um OK quando o sub2 cancela. Com perdas, a
+diferença para o mínimo são as retransmissões.
+
+Este cenário foi corrido em localhost com estas configurações (endereços e portas
+trocados, mantendo a mesma ordem entre brokers) e 10 % de perda em todos os
+processos: todos os subscribers receberam exatamente o esperado, sem duplicados em
+G2. Não substitui o ensaio no CORE.
+
