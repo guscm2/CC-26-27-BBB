@@ -66,22 +66,28 @@ if config.peers:
 
 Cada protocolo tem o seu cabeçalho fixo: **SubControl (TCP, 7 bytes)** e
 **EventCast (UDP, 9 bytes)**. Os campos numéricos são *unsigned* e big-endian
-(ordem de rede). Os dois começam pelo mesmo byte, que junta o tipo (4 bits), o qos
-(2 bits) e 2 bits reservados a zero. Em cada cabeçalho fixo só estão campos que
-fazem sentido para todas as mensagens que o usam.
+(ordem de rede) e são empacotados e desempacotados com `struct`, a partir de
+formatos definidos uma vez no topo de `protocol.py`. Os dois cabeçalhos começam
+pelo mesmo byte, que junta o tipo (4 bits), o qos (2 bits) e 2 bits reservados a
+zero. Em cada cabeçalho fixo só estão campos que fazem sentido para todas as
+mensagens que o usam.
 
 ```python
-CONTROL_HEADER_SIZE = 7
-EVENT_HEADER_SIZE = 9
+CONTROL_HEADER = struct.Struct("!BHI")      # 1.º byte, comprimento, transmission_id  = 7 B
+EVENT_HEADER = struct.Struct("!BII")        # 1.º byte, transmission_id, session_id   = 9 B
+PUBLICATION_FIELDS = struct.Struct("!IBH")  # message_id, tam. do tópico, tam. do payload
 
-first = (kind << 4) | (qos << 2)
+first = (kind << 4) | (qos << 2)            # bits: o struct só trabalha com bytes inteiros
 
-# SubControl: 1.º byte · comprimento do corpo (2) · transmission_id (4) · corpo
-first + uint(len(body), 2) + uint(transmission_id, 4) + body
+# SubControl: cabeçalho + corpo
+_pack(CONTROL_HEADER, first, len(body), transmission_id) + body
 
-# EventCast: 1.º byte · transmission_id (4) · session_id (4) · resto
-first + uint(transmission_id, 4) + uint(session_id, 4) + body
+# EventCast: cabeçalho + resto
+_pack(EVENT_HEADER, first, transmission_id, session_id) + body
 ```
+
+`_pack` chama `layout.pack(...)` e converte o `struct.error` de um valor que não
+cabe no campo num `ProtocolError`.
 
 | Cabeçalho | Bytes | Campo |
 | --- | --- | --- |
@@ -143,9 +149,8 @@ não pode ter mais nada a seguir:
 def decode_datagram(data):
     if len(data) < EVENT_HEADER_SIZE:
         raise ProtocolError("truncated header")
-    kind, qos = _read_first_byte(data[0], EVENT_KINDS, "EventCast")
-    transmission_id = int.from_bytes(data[1:5], "big")
-    session_id = int.from_bytes(data[5:9], "big")
+    first, transmission_id, session_id = EVENT_HEADER.unpack_from(data)
+    kind, qos = _read_first_byte(first, EVENT_KINDS, "EventCast")
     body = bytes(data[EVENT_HEADER_SIZE:])
     if kind == Kind.ACK and body:
         raise ProtocolError("ACK has no body")
@@ -161,11 +166,14 @@ variável. O datagrama tem de ter exatamente os bytes anunciados: a menos ou a m
 
 ```python
 reader = Reader(frame.body)
-message_id, topic_size, payload_size = reader.number(4), reader.number(1), reader.number(2)
+message_id, topic_size, payload_size = reader.unpack(PUBLICATION_FIELDS)   # struct.unpack
 topic = _decode_text(reader.take(topic_size))
-payload = reader.take(payload_size)
+payload = reader.take(payload_size)       # o payload não é desempacotado: são só bytes
 reader.finish()
 ```
+
+`Reader.unpack(layout)` tira os `layout.size` bytes seguintes (dando erro se não
+houver bytes suficientes) e aplica `struct.unpack`.
 
 O limite é `65507` bytes, o máximo de payload UDP IPv4. Na prática os payloads
 devem ser pequenos para evitar fragmentação IP.
@@ -395,7 +403,7 @@ Quando chega o instante de um evento, atribui **dois** identificadores:
 message_id, txid = self.next_message_id, self.next_transmission_id
 self.next_message_id += 1
 self.next_transmission_id += 1
-payload = f"reading={generated + 1}".encode("utf-8")
+payload = f"reading {generated + 1} of {flow.count}".encode("utf-8")
 packet = publication_packet(Kind.PUBLISH, txid, self.session_id, flow.qos,
                             message_id, flow.topic, payload)
 ```

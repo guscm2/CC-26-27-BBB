@@ -46,7 +46,8 @@ class Publisher(NetworkClient):
             message_id, txid = self.next_message_id, self.next_transmission_id
             self.next_message_id += 1
             self.next_transmission_id += 1
-            payload = f"reading={generated + 1}".encode("utf-8")
+            # Synthetic, human-readable content; opaque to the protocol.
+            payload = f"reading {generated + 1} of {flow.count}".encode("utf-8")
             packet = publication_packet(Kind.PUBLISH, txid, self.session_id, flow.qos,
                                         message_id, flow.topic, payload)
             # Log first, so no delivery can be logged before its publication.

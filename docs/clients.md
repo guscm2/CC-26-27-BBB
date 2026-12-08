@@ -43,7 +43,8 @@ pela resposta WELCOME. Cada cliente anuncia no HELLO a sua porta UDP efémera.
 
 Depois do WELCOME, espera `start_after` segundos. Uma fila ordenada pelos próximos
 instantes de envio permite gerar vários fluxos ao mesmo tempo, cada um com o seu
-`count`, `rate`, tópico e qos. O conteúdo sintético é `reading=1`, `reading=2`, etc.
+`count`, `rate`, tópico e qos. O conteúdo sintético é texto legível com o número da
+leitura e o total do fluxo: `reading 1 of 200`, `reading 2 of 200`, etc.
 
 Cada publicação recebe um `message_id` de 32 bits. Cada envio inicial recebe também
 um identificador de transmissão, de âmbito local à sessão. São contadores separados;

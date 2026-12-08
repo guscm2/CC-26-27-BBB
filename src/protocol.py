@@ -18,23 +18,32 @@ After the EventCast header, PUBLISH and DELIVER carry message_id (4),
 topic length (1), payload length (2), the topic and the payload. ACK carries
 nothing else.
 
-All integers are unsigned big endian. A text field is 1 length byte followed
-by that many UTF-8 bytes. IDs (transmission, session, message) use 4 bytes.
+Numeric fields are packed and unpacked with `struct`, always in network order
+('!' = big endian): B = 1 byte, H = 2 bytes, I = 4 bytes, all unsigned.
+A text field is 1 length byte followed by that many UTF-8 bytes.
 """
 
 from dataclasses import dataclass
 from enum import IntEnum
+import struct
 
-CONTROL_HEADER_SIZE = 7
-EVENT_HEADER_SIZE = 9
-PUBLICATION_FIELDS_SIZE = 7              # message_id (4) + topic length (1) + payload length (2)
-MAX_DATAGRAM = 65507                     # largest UDP payload over IPv4
-MAX_CONTROL_BODY = 0xFFFF                # fits in the 2-byte length field
-MAX_ID = (1 << 32) - 1                   # every ID is 4 bytes; counters never wrap
-MAX_TEXT = 255                           # a text length is 1 byte
-RETRY_INTERVAL = 0.25                    # UDP retransmission timer (seconds)
-IO_BATCH = 64                            # max messages handled per socket event
-MAX_CONTROL_BUFFER = 1024 * 1024         # max queued SubControl bytes per connection
+# Fixed layouts, field by field ('!' = network byte order, big endian).
+CONTROL_HEADER = struct.Struct("!BHI")      # 1st byte, body length, transmission_id   = 7 B
+EVENT_HEADER = struct.Struct("!BII")        # 1st byte, transmission_id, session_id    = 9 B
+PUBLICATION_FIELDS = struct.Struct("!IBH")  # message_id, topic length, payload length = 7 B
+HELLO_FIELDS = struct.Struct("!BH")         # role, client UDP port (then client_id)   = 3 B
+WELCOME_FIELDS = struct.Struct("!IH")       # session_id, broker UDP port (then id)    = 6 B
+TEXT_LENGTH = struct.Struct("!B")           # length byte in front of a text           = 1 B
+
+CONTROL_HEADER_SIZE = CONTROL_HEADER.size   # 7
+EVENT_HEADER_SIZE = EVENT_HEADER.size       # 9
+MAX_DATAGRAM = 65507                        # largest UDP payload over IPv4
+MAX_CONTROL_BODY = 0xFFFF                   # fits in the 2-byte length field
+MAX_ID = (1 << 32) - 1                      # every ID is 4 bytes; counters never wrap
+MAX_TEXT = 255                              # a text length is 1 byte
+RETRY_INTERVAL = 0.25                       # UDP retransmission timer (seconds)
+IO_BATCH = 64                               # max messages handled per socket event
+MAX_CONTROL_BUFFER = 1024 * 1024            # max queued SubControl bytes per connection
 
 
 class ProtocolError(ValueError):
@@ -68,10 +77,14 @@ class Role(IntEnum):
     BROKER = 3
 
 
-def uint(value, size):
-    if not isinstance(value, int) or not 0 <= value < 1 << (size * 8):
-        raise ProtocolError("integer outside field range")
-    return value.to_bytes(size, "big")
+def _pack(layout, *values):
+    """struct.pack with the protocol's own error: a value that does not fit its field."""
+    if any(not isinstance(value, int) for value in values):
+        raise ProtocolError("integer field expected")
+    try:
+        return layout.pack(*values)
+    except struct.error as exc:
+        raise ProtocolError("integer outside field range") from exc
 
 
 def valid_name(value):
@@ -83,7 +96,7 @@ def valid_name(value):
 
 def text(value):
     data = value.encode("utf-8")
-    return uint(len(data), 1) + data
+    return _pack(TEXT_LENGTH, len(data)) + data
 
 
 def _decode_text(data):
@@ -94,6 +107,8 @@ def _decode_text(data):
 
 
 class Reader:
+    """Reads a body field by field; any missing or extra byte is a ProtocolError."""
+
     def __init__(self, data):
         self.data = data
         self.offset = 0
@@ -106,11 +121,12 @@ class Reader:
         self.offset = end
         return value
 
-    def number(self, size):
-        return int.from_bytes(self.take(size), "big")
+    def unpack(self, layout):
+        return layout.unpack(self.take(layout.size))
 
     def text(self):
-        return _decode_text(self.take(self.number(1)))
+        (size,) = self.unpack(TEXT_LENGTH)
+        return _decode_text(self.take(size))
 
     def finish(self):
         if self.offset != len(self.data):
@@ -138,7 +154,7 @@ def _check_qos(kind, qos):
 def _first_byte(kind, qos, allowed, protocol):
     kind = _kind(kind, allowed, protocol)
     _check_qos(kind, qos)
-    return uint((kind << 4) | (qos << 2), 1)
+    return (kind << 4) | (qos << 2)
 
 
 def _read_first_byte(first, allowed, protocol):
@@ -164,16 +180,16 @@ def encode_control(kind, transmission_id, body=b"", qos=0):
     first = _first_byte(kind, qos, CONTROL_KINDS, "SubControl")
     if len(body) > MAX_CONTROL_BODY:
         raise ProtocolError("body too large")
-    return first + uint(len(body), 2) + uint(transmission_id, 4) + body
+    return _pack(CONTROL_HEADER, first, len(body), transmission_id) + body
 
 
 def read_control_header(data):
     """Return (kind, qos, body length, transmission_id) from the first 7 bytes."""
     if len(data) < CONTROL_HEADER_SIZE:
         raise ProtocolError("truncated header")
-    kind, qos = _read_first_byte(data[0], CONTROL_KINDS, "SubControl")
-    size = int.from_bytes(data[1:3], "big")
-    return kind, qos, size, int.from_bytes(data[3:7], "big")
+    first, size, transmission_id = CONTROL_HEADER.unpack_from(data)
+    kind, qos = _read_first_byte(first, CONTROL_KINDS, "SubControl")
+    return kind, qos, size, transmission_id
 
 
 def pop_control_frame(buffer):
@@ -190,16 +206,17 @@ def pop_control_frame(buffer):
 
 
 def hello_body(role, data_port, client_id):
-    return uint(role, 1) + uint(data_port, 2) + text(client_id)
+    return _pack(HELLO_FIELDS, role, data_port) + text(client_id)
 
 
 def parse_hello(body):
     reader = Reader(body)
+    role, port = reader.unpack(HELLO_FIELDS)
     try:
-        role = Role(reader.number(1))
+        role = Role(role)
     except ValueError as exc:
         raise ProtocolError("unknown role") from exc
-    port, client_id = reader.number(2), reader.text()
+    client_id = reader.text()
     reader.finish()
     if not port or not valid_name(client_id):
         raise ProtocolError("invalid UDP port or client ID")
@@ -207,12 +224,13 @@ def parse_hello(body):
 
 
 def welcome_body(session_id, data_port, broker_id):
-    return uint(session_id, 4) + uint(data_port, 2) + text(broker_id)
+    return _pack(WELCOME_FIELDS, session_id, data_port) + text(broker_id)
 
 
 def parse_welcome(body):
     reader = Reader(body)
-    session_id, data_port, broker_id = reader.number(4), reader.number(2), reader.text()
+    session_id, data_port = reader.unpack(WELCOME_FIELDS)
+    broker_id = reader.text()
     reader.finish()
     if not session_id or not data_port or not valid_name(broker_id):
         raise ProtocolError("invalid WELCOME")
@@ -257,7 +275,7 @@ class EventFrame:
 
 def encode_event(kind, transmission_id, session_id, body=b"", qos=0):
     first = _first_byte(kind, qos, EVENT_KINDS, "EventCast")
-    packet = first + uint(transmission_id, 4) + uint(session_id, 4) + body
+    packet = _pack(EVENT_HEADER, first, transmission_id, session_id) + body
     if len(packet) > MAX_DATAGRAM:
         raise ProtocolError("datagram too large")
     return packet
@@ -269,9 +287,8 @@ def decode_datagram(data):
         raise ProtocolError("truncated header")
     if len(data) > MAX_DATAGRAM:
         raise ProtocolError("datagram too large")
-    kind, qos = _read_first_byte(data[0], EVENT_KINDS, "EventCast")
-    transmission_id = int.from_bytes(data[1:5], "big")
-    session_id = int.from_bytes(data[5:9], "big")
+    first, transmission_id, session_id = EVENT_HEADER.unpack_from(data)
+    kind, qos = _read_first_byte(first, EVENT_KINDS, "EventCast")
     body = bytes(data[EVENT_HEADER_SIZE:])
     if kind == Kind.ACK and body:
         raise ProtocolError("ACK has no body")
@@ -283,9 +300,7 @@ def publication_packet(kind, transmission_id, session_id, qos, message_id, topic
     if kind not in (Kind.PUBLISH, Kind.DELIVER):
         raise ProtocolError("not a publication")
     topic_bytes = topic.encode("utf-8")
-    if len(topic_bytes) > MAX_TEXT:
-        raise ProtocolError("topic too long")
-    body = (uint(message_id, 4) + uint(len(topic_bytes), 1) + uint(len(payload), 2)
+    body = (_pack(PUBLICATION_FIELDS, message_id, len(topic_bytes), len(payload))
             + topic_bytes + payload)
     return encode_event(kind, transmission_id, session_id, body, qos)
 
@@ -307,9 +322,9 @@ def parse_publication(frame):
     if frame.kind not in (Kind.PUBLISH, Kind.DELIVER):
         raise ProtocolError("not a publication")
     reader = Reader(frame.body)
-    message_id, topic_size, payload_size = reader.number(4), reader.number(1), reader.number(2)
+    message_id, topic_size, payload_size = reader.unpack(PUBLICATION_FIELDS)
     topic = _decode_text(reader.take(topic_size))
-    payload = reader.take(payload_size)
+    payload = reader.take(payload_size)    # the payload is not unpacked: just its bytes
     reader.finish()        # the datagram must have exactly the announced sizes
     validate_topic(topic)
     return Publication(frame.qos, message_id, topic, payload)

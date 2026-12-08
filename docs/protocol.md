@@ -2,8 +2,9 @@
 
 Cada protocolo tem **o seu cabeçalho fixo**: o **SubControl**, plano de controlo
 sobre TCP (sessão, subscrições, fecho), e o **EventCast**, plano de dados sobre
-UDP (publicações, entregas e as suas confirmações). Tudo é construído e lido byte
-a byte em `src/protocol.py`, sem bibliotecas de serialização.
+UDP (publicações, entregas e as suas confirmações). Tudo é construído e lido campo
+a campo em `src/protocol.py`, com `struct.pack`/`struct.unpack` da biblioteca padrão
+(secção 1.1); não se usa nenhuma biblioteca de serialização.
 
 ## 1. Regras gerais
 
@@ -16,6 +17,34 @@ a byte em `src/protocol.py`, sem bibliotecas de serialização.
 4. **Tudo o que vai por TCP usa o cabeçalho SubControl; tudo o que vai por UDP
    usa o cabeçalho EventCast.** Cada cabeçalho fixo tem só campos que fazem sentido
    para **todas** as mensagens que o usam.
+
+### 1.1 Empacotar e desempacotar (`struct`)
+
+Os campos numéricos são convertidos em bytes com `struct.pack` e lidos com
+`struct.unpack`, sempre com `!` (ordem de rede, big endian). Cada formato descreve,
+campo a campo, o layout que nós definimos: `B` = 1 byte, `H` = 2 bytes, `I` = 4
+bytes, todos sem sinal.
+
+| Formato | Campos | Bytes |
+| --- | --- | --- |
+| `!BHI` | cabeçalho SubControl: 1.º byte · comprimento · transmission_id | 7 |
+| `!BII` | cabeçalho EventCast: 1.º byte · transmission_id · session_id | 9 |
+| `!IBH` | PUBLISH/DELIVER: message_id · tamanho do tópico · tamanho do payload | 7 |
+| `!BH` | HELLO: role · porta UDP do cliente (segue-se o client_id) | 3 |
+| `!IH` | WELCOME: session_id · porta UDP do broker (segue-se o broker_id) | 6 |
+| `!B` | tamanho de um texto | 1 |
+
+O 1.º byte (tipo, qos e reservado) é montado com operações de bits antes do
+`pack`, porque o `struct` trabalha com bytes inteiros. Textos, o tópico e o payload
+não passam pelo `struct`: são os próprios bytes, com o tamanho à frente ou no
+cabeçalho. Um valor que não caiba no seu campo dá erro de protocolo, e a leitura
+de um corpo (`Reader`) rejeita mensagens truncadas ou com bytes a mais.
+
+```python
+EVENT_HEADER = struct.Struct("!BII")
+packet = EVENT_HEADER.pack(first, transmission_id, session_id) + body          # empacotar
+first, transmission_id, session_id = EVENT_HEADER.unpack_from(data)             # desempacotar
+```
 
 Mensagem **SubControl** (HELLO, WELCOME, SUBSCRIBE, UNSUBSCRIBE, OK, ERROR, BYE):
 
@@ -184,7 +213,7 @@ Cabeçalho EventCast (9 B) seguido de:
 
 | Mensagem | Cabeçalho variável | Payload |
 | --- | --- | --- |
-| PUBLISH | message_id (4) · tamanho do tópico (1) · tamanho do payload (2) · tópico (UTF-8) | `reading=N` |
+| PUBLISH | message_id (4) · tamanho do tópico (1) · tamanho do payload (2) · tópico (UTF-8) | `reading N of C` |
 | DELIVER | igual ao PUBLISH | igual |
 | ACK | — (só o cabeçalho fixo) | — |
 
@@ -198,7 +227,7 @@ seu tamanho já está no campo tamanho do tópico.
 | tamanho do tópico | 1 byte | número de bytes do tópico (máximo 255) |
 | tamanho do payload | 2 bytes | número de bytes do payload |
 | tópico | variável | `regiao/estacao/metrica` em UTF-8 |
-| payload | variável | conteúdo opaco (`reading=N`) |
+| payload | variável | conteúdo opaco (`reading N of C`) |
 
 O datagrama de um PUBLISH ou DELIVER tem de ter exatamente
 `9 + 7 + tamanho do tópico + tamanho do payload` bytes; um ACK tem exatamente 9.
@@ -206,10 +235,14 @@ O datagrama de um PUBLISH ou DELIVER tem de ter exatamente
 ### O payload
 
 O payload vem depois do tópico, e o seu tamanho está no campo tamanho do payload.
-O publisher gera um conteúdo sintético: o texto `reading=` seguido do número da
-leitura **dentro daquele fluxo** (1, 2, …, `count`), em UTF-8. Tem
-`8 + número de algarismos` bytes: `reading=1` são 9 bytes,
-`72 65 61 64 69 6e 67 3d 31`.
+O publisher gera um conteúdo sintético e legível, em UTF-8:
+`reading N of C`, em que **N** é o número da leitura **dentro daquele fluxo**
+(1, 2, …) e **C** é o total de leituras do fluxo (o `count` da configuração).
+Lê-se diretamente numa captura: "leitura 1 de 100". Exemplo, 16 bytes:
+`reading 1 of 100` → `72 65 61 64 69 6e 67 20 31 20 6f 66 20 31 30 30`.
+
+O N não é o `message_id`: é só conteúdo. Com dois fluxos, a 1.ª temperatura e a
+1.ª humidade têm ambas `reading 1 of …`, mas `message_id` diferentes.
 
 O payload é opaco: o broker copia-o do PUBLISH para o DELIVER sem o ler, e nada
 no protocolo (encaminhamento, ACK, retransmissão, deduplicação) depende do seu
@@ -284,7 +317,7 @@ Um por cada linha `subscribe` e por cada `at … subscribe=`.
 50  00 00  00 00 00 02     tipo 5 (OK), corpo vazio, confirma o pedido tx=2
 ```
 
-### (7) PUBLISH — publisher → broker, UDP, 48 bytes
+### (7) PUBLISH — publisher → broker, UDP, 55 bytes
 
 ```text
 88                  tipo 8 (PUBLISH), qos 2 → 1000 10 00      ┐
@@ -292,12 +325,12 @@ Um por cada linha `subscribe` e por cada `at … subscribe=`.
 00 00 00 11         session_id do publisher                   ┘
 00 00 00 01         message_id = 1                            ┐
 17                  tamanho do tópico = 23 bytes              │ cabeçalho variável
-00 09               tamanho do payload = 9 bytes              │ (7 B + tópico = 30 B)
+00 10               tamanho do payload = 16 bytes             │ (7 B + tópico = 30 B)
 6e 6f … 79          tópico = "north/station7/humidity" (23 B) ┘
-72 65 61 64 69 6e 67 3d 31   PAYLOAD = "reading=1"
+72 65 61 64 69 6e 67 20 31 20 6f 66 20 31 30 30   PAYLOAD = "reading 1 of 100"
 ```
 
-Total: 9 (cabeçalho fixo) + 30 (cabeçalho variável) + 9 (payload) = 48 bytes.
+Total: 9 (cabeçalho fixo) + 30 (cabeçalho variável) + 16 (payload) = 55 bytes.
 
 ### (8) ACK — broker → publisher, UDP, 9 bytes
 
@@ -308,7 +341,7 @@ a0  00 00 00 01  00 00 00 11     tipo 10 (ACK), confirma o tx=1, sessão do publ
 Significa "o broker aceitou a publicação" e passou a ser responsável por a entregar.
 Não significa que os subscribers já a receberam.
 
-### (9) DELIVER — broker → subscriber, UDP, 48 bytes
+### (9) DELIVER — broker → subscriber, UDP, 55 bytes
 
 ```text
 98                  tipo 9 (DELIVER), qos 2 (efetivo)
@@ -316,9 +349,9 @@ Não significa que os subscribers já a receberam.
 00 00 00 22         session_id ← agora é o do SUBSCRIBER
 00 00 00 01         message_id = 1 ← igual ao do publisher
 17                  tamanho do tópico = 23 ← igual
-00 09               tamanho do payload = 9 ← igual
+00 10               tamanho do payload = 16 ← igual
 6e 6f … 79          tópico ← igual
-72 65 61 64 69 6e 67 3d 31   payload ← igual (copiado sem ser lido)
+72 65 61 64 69 6e 67 20 31 20 6f 66 20 31 30 30   payload ← igual (copiado sem ser lido)
 ```
 
 ### (10) ACK — subscriber → broker, UDP, 9 bytes
