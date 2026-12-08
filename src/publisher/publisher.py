@@ -5,8 +5,7 @@ import heapq
 
 from client import NetworkClient, IO_BATCH
 from protocol import (
-    Kind, Role, MAX_ID, RETRY_INTERVAL, ProtocolError, encode_frame, parse_ack,
-    publication_body,
+    Kind, Role, MAX_ID, RETRY_INTERVAL, ProtocolError, publication_packet,
 )
 
 
@@ -48,8 +47,8 @@ class Publisher(NetworkClient):
             self.next_message_id += 1
             self.next_transmission_id += 1
             payload = f"reading={generated + 1}".encode("utf-8")
-            packet = encode_frame(Kind.PUBLISH, txid, publication_body(
-                self.session_id, message_id, flow.topic, payload), flow.qos)
+            packet = publication_packet(Kind.PUBLISH, txid, self.session_id, flow.qos,
+                                        message_id, flow.topic, payload)
             # Log first, so no delivery can be logged before its publication.
             # Retries reuse the bytes and do not add another publication log line.
             self._write_log(flow.topic, message_id)
@@ -68,7 +67,7 @@ class Publisher(NetworkClient):
                 pending.sent_at = now
 
     def _datagram(self, frame):
-        if frame.kind == Kind.ACK and parse_ack(frame.body) == self.session_id:
+        if frame.kind == Kind.ACK:
             self.pending.pop(frame.transmission_id, None)
             if not self.schedule and not self.pending:
                 self.stop()

@@ -155,8 +155,10 @@ Não há dissector personalizado: usar Follow TCP Stream e os bytes descritos em
 - HELLO (tipo 1), WELCOME (2) completo antes do primeiro UDP do cliente;
   porta 7311 (`1c 8f`) nos dois bytes após os quatro bytes de sessão do WELCOME.
 - SUBSCRIBE (3) e OK (5); PUBLISH (8), DELIVER (9), ACK (10).
-- Cabeçalho comum (7 B): byte 0 = tipo e qos (`88` PUBLISH G2, `84` PUBLISH G1,
-  `a0` ACK), bytes 1–2 = comprimento do corpo, bytes 3–6 = transmission_id.
+- Dois cabeçalhos. TCP (SubControl, 7 B): byte 0 = tipo e qos, bytes 1–2 =
+  comprimento do corpo, bytes 3–6 = transmission_id. UDP (EventCast, 9 B): byte 0 =
+  tipo e qos (`88` PUBLISH G2, `84` PUBLISH G1, `98`/`94` DELIVER, `a0` ACK),
+  bytes 1–4 = transmission_id, bytes 5–8 = session_id. Um ACK tem só 9 bytes.
   Ver os exemplos byte a byte em [protocol.md](protocol.md).
 - Session ID muda no salto do broker; tópico/message_id permanecem iguais.
 - Repetições a aproximadamente 250 ms, ACK associado ao txid correto,

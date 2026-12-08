@@ -1,86 +1,85 @@
 # Protocolos SubControl e EventCast — formato binário
 
-Os dois protocolos têm **dois tipos de mensagem, cada um com o seu cabeçalho fixo**:
-as mensagens de **dados** (PUBLISH e DELIVER) e as mensagens de **controlo** (todas
-as outras, incluindo o ACK). O SubControl corre sobre TCP (sessão, subscrições,
-fecho) e o EventCast sobre UDP (publicações, entregas, confirmações). Tudo é
-construído e lido byte a byte em `src/protocol.py`, sem bibliotecas de serialização.
+Cada protocolo tem **o seu cabeçalho fixo**: o **SubControl**, plano de controlo
+sobre TCP (sessão, subscrições, fecho), e o **EventCast**, plano de dados sobre
+UDP (publicações, entregas e as suas confirmações). Tudo é construído e lido byte
+a byte em `src/protocol.py`, sem bibliotecas de serialização.
 
 ## 1. Regras gerais
 
 1. Os inteiros são **sem sinal e big endian** (ordem de rede).
-2. Um **texto** (ID, tópico, filtro, motivo de erro) é **1 byte com o tamanho**
-   seguido desses bytes em UTF-8, sem terminador. Máximo: 255 bytes.
+2. Um **texto** (ID, filtro, motivo de erro) é **1 byte com o tamanho** seguido
+   desses bytes em UTF-8, sem terminador. Máximo: 255 bytes.
    Exemplo: `"sub1"` → `04 73 75 62 31`.
-   Exceção: o tópico de PUBLISH e DELIVER tem o tamanho no cabeçalho de dados
-   (secção 2.3), por isso os seus bytes vêm sem prefixo.
 3. Todos os **identificadores** (`transmission_id`, `session_id`, `message_id`)
    têm **4 bytes**. As **portas** têm 2 bytes.
-4. Há dois tipos de mensagem, **de controlo** e **de dados**, cada um com o seu
-   cabeçalho fixo (secção 2). O primeiro byte é igual nos dois e o tipo diz qual
-   deles se segue.
+4. **Tudo o que vai por TCP usa o cabeçalho SubControl; tudo o que vai por UDP
+   usa o cabeçalho EventCast.** Cada cabeçalho fixo tem só campos que fazem sentido
+   para **todas** as mensagens que o usam.
 
-Mensagem de **controlo** (HELLO, WELCOME, SUBSCRIBE, UNSUBSCRIBE, OK, ERROR, BYE, ACK):
+Mensagem **SubControl** (HELLO, WELCOME, SUBSCRIBE, UNSUBSCRIBE, OK, ERROR, BYE):
 
 ```text
-┌───────────────────────┬─────────────────────┐
-│ cabeçalho de controlo │ cabeçalho variável  │
-│ fixo (7 B)            │ (depende do tipo:   │
-│                       │ campos de controlo) │
-└───────────────────────┴─────────────────────┘
+┌───────────────────────┬──────────────────────┐
+│ cabeçalho SubControl  │ corpo                │
+│ fixo (7 B)            │ (campos de controlo  │
+│                       │ próprios do tipo)    │
+└───────────────────────┴──────────────────────┘
 ```
 
-Mensagem de **dados** (PUBLISH, DELIVER):
+Mensagem **EventCast** (PUBLISH, DELIVER, ACK):
 
 ```text
-┌────────────────────┬────────────────────┬─────────┐
-│ cabeçalho de dados │ cabeçalho variável │ payload │
-│ fixo (16 B)        │ (tópico)           │ (opaco) │
-└────────────────────┴────────────────────┴─────────┘
+┌───────────────────────┬────────────────────────────────────┬─────────┐
+│ cabeçalho EventCast   │ cabeçalho variável                 │ payload │
+│ fixo (9 B)            │ (PUBLISH/DELIVER: message_id e     │ (opaco) │
+│                       │ tamanhos; depois o tópico)         │         │
+└───────────────────────┴────────────────────────────────────┴─────────┘
+       o ACK é só o cabeçalho fixo (9 B): não tem nada a seguir
 ```
 
 Toda a informação de controlo está no cabeçalho (fixo ou variável). O **payload**
 é o único conteúdo opaco: o protocolo transporta-o sem o interpretar. Só existe
-nas mensagens de dados.
+no PUBLISH e no DELIVER, as únicas mensagens que levam uma publicação.
 
 ## 2. Cabeçalhos
 
-Há dois cabeçalhos fixos, um por tipo de mensagem. Ambos começam pelo mesmo byte
-(tipo, qos, reservado), e é o **tipo** que diz qual dos dois se segue.
+| Cabeçalho | Transporte | Mensagens | Tamanho |
+| --- | --- | --- | --- |
+| SubControl | TCP | HELLO, WELCOME, SUBSCRIBE, UNSUBSCRIBE, OK, ERROR, BYE | 7 bytes |
+| EventCast | UDP | PUBLISH, DELIVER, ACK | 9 bytes |
 
-| Cabeçalho | Mensagens | Tamanho |
-| --- | --- | --- |
-| de controlo | HELLO, WELCOME, SUBSCRIBE, UNSUBSCRIBE, OK, ERROR, BYE, ACK | 7 bytes |
-| de dados | PUBLISH, DELIVER | 16 bytes |
-
-### 2.1 Primeiro byte (comum aos dois)
+### 2.1 Primeiro byte (igual nos dois)
 
 ```text
-┌────────┬───────┬───────────┐
-│ tipo   │ qos   │ reservado │
-│ 4 bits │ 2 bits│ 2 bits = 0│
-└────────┴───────┴───────────┘
-  bits 7–4  3–2     1–0
+┌────────┬────────┬────────────┐
+│ tipo   │ qos    │ reservado  │
+│ 4 bits │ 2 bits │ 2 bits = 0 │
+└────────┴────────┴────────────┘
+  bits 7–4  3–2      1–0
 ```
 
 | Campo | Tamanho | Significado |
 | --- | --- | --- |
-| tipo | 4 bits | que mensagem é (tabela abaixo); 8 e 9 têm cabeçalho de dados, os outros de controlo |
+| tipo | 4 bits | que mensagem é (tabela abaixo) |
 | qos | 2 bits | garantia: 1 = G1, 2 = G2; 0 nos tipos sem garantia |
 | reservado | 2 bits | sempre 0; se não for, a mensagem é rejeitada |
 
-| Tipo | Valor | Transporte | Cabeçalho | qos no cabeçalho | 1.º byte |
-| --- | --- | --- | --- | --- | --- |
-| HELLO | 1 | TCP | controlo | 0 | `10` |
-| WELCOME | 2 | TCP | controlo | 0 | `20` |
-| SUBSCRIBE | 3 | TCP | controlo | 1 ou 2 (da subscrição) | `34` / `38` |
-| UNSUBSCRIBE | 4 | TCP | controlo | 0 | `40` |
-| OK | 5 | TCP | controlo | 0 | `50` |
-| ERROR | 6 | TCP | controlo | 0 | `60` |
-| BYE | 7 | TCP | controlo | 0 | `70` |
-| PUBLISH | 8 | UDP | dados | 1 ou 2 (do fluxo) | `84` / `88` |
-| DELIVER | 9 | UDP | dados | 1 ou 2 (efetivo) | `94` / `98` |
-| ACK | 10 | UDP | controlo | 0 | `a0` |
+| Tipo | Valor | Protocolo | qos no 1.º byte | 1.º byte |
+| --- | --- | --- | --- | --- |
+| HELLO | 1 | SubControl (TCP) | 0 | `10` |
+| WELCOME | 2 | SubControl (TCP) | 0 | `20` |
+| SUBSCRIBE | 3 | SubControl (TCP) | 1 ou 2 (da subscrição) | `34` / `38` |
+| UNSUBSCRIBE | 4 | SubControl (TCP) | 0 | `40` |
+| OK | 5 | SubControl (TCP) | 0 | `50` |
+| ERROR | 6 | SubControl (TCP) | 0 | `60` |
+| BYE | 7 | SubControl (TCP) | 0 | `70` |
+| PUBLISH | 8 | EventCast (UDP) | 1 ou 2 (do fluxo) | `84` / `88` |
+| DELIVER | 9 | EventCast (UDP) | 1 ou 2 (efetivo) | `94` / `98` |
+| ACK | 10 | EventCast (UDP) | 0 | `a0` |
+
+Os tipos são únicos nos dois protocolos: um tipo EventCast (8–10) a chegar por TCP,
+ou um tipo SubControl (1–7) a chegar por UDP, é rejeitado.
 
 **Leitura rápida do 1.º byte em hexadecimal:** o 1.º algarismo é o tipo; o 2.º é
 `4` para G1, `8` para G2 e `0` sem qos (porque `01 00` = 4 e `10 00` = 8).
@@ -93,69 +92,64 @@ primeiro = (tipo << 4) | (qos << 2)                 # construir
 tipo, qos = primeiro >> 4, (primeiro >> 2) & 0b11   # ler
 ```
 
-### 2.2 Cabeçalho de controlo (7 bytes)
-
-Usado por todas as mensagens de controlo: no TCP, as de sessão, subscrição e
-fecho; no UDP, o ACK.
+### 2.2 Cabeçalho SubControl (TCP, 7 bytes)
 
 ```text
- byte 0                         bytes 1–2              bytes 3–6
-┌────────┬───────┬───────────┐ ┌────────────────────┐ ┌──────────────────────┐
-│ tipo   │ qos   │ reservado │ │ comprimento corpo  │ │ transmission_id      │
-│ 4 bits │ 2 bits│ 2 bits = 0│ │ 16 bits            │ │ 32 bits              │
-└────────┴───────┴───────────┘ └────────────────────┘ └──────────────────────┘
-  bits 7–4  3–2     1–0
-```
-
-| Campo | Tamanho | Significado |
-| --- | --- | --- |
-| 1.º byte | 1 byte | tipo, qos e reservado (secção 2.1) |
-| comprimento | 2 bytes | número de bytes do corpo (o que vem depois do cabeçalho) |
-| transmission_id | 4 bytes | TCP: liga resposta a pedido. UDP: número de sequência que o ACK confirma |
-
-### 2.3 Cabeçalho de dados (16 bytes)
-
-Usado por PUBLISH e DELIVER, sempre em UDP.
-
-```text
-┌────────┬────────┬────────────┬─────────────────┬────────────┐
-│ tipo   │ qos    │ reservado  │ transmission_id │ session_id │
-│ 4 bits │ 2 bits │ 2 bits = 0 │ 32 bits         │ 32 bits    │
-└────────┴────────┴────────────┴─────────────────┴────────────┘
-
-┌────────────┬───────────────────┬────────────────────┐
-│ message_id │ tamanho do tópico │ tamanho do payload │
-│ 32 bits    │ 8 bits            │ 16 bits            │
-└────────────┴───────────────────┴────────────────────┘
+ byte 0                     bytes 1–2              bytes 3–6
+┌──────┬─────┬────────────┐ ┌────────────────────┐ ┌──────────────────────┐
+│ tipo │ qos │ reservado  │ │ comprimento corpo  │ │ transmission_id      │
+│ 4 b  │ 2 b │ 2 b = 0    │ │ 16 bits            │ │ 32 bits              │
+└──────┴─────┴────────────┘ └────────────────────┘ └──────────────────────┘
 ```
 
 | Campo | Bytes | Tamanho | Significado |
 | --- | --- | --- | --- |
-| 1.º byte | 0 | 1 byte | tipo (8 = PUBLISH, 9 = DELIVER), qos (1 = G1, 2 = G2) e reservado (secção 2.1) |
-| transmission_id | 1–4 | 4 bytes | número de sequência que o ACK confirma |
-| session_id | 5–8 | 4 bytes | sessão do emissor (PUBLISH) ou do destinatário (DELIVER) nesse salto |
-| message_id | 9–12 | 4 bytes | identificador da publicação, de ponta a ponta |
-| tamanho do tópico | 13 | 1 byte | número de bytes do tópico (máximo 255) |
-| tamanho do payload | 14–15 | 2 bytes | número de bytes do payload |
+| 1.º byte | 0 | 1 byte | tipo, qos e reservado (secção 2.1) |
+| comprimento | 1–2 | 2 bytes | número de bytes do corpo; 0 no OK e no BYE |
+| transmission_id | 3–6 | 4 bytes | liga cada resposta (WELCOME, OK, ERROR) ao pedido a que responde |
 
-Depois do cabeçalho vêm o tópico (UTF-8, sem prefixo de tamanho) e o payload.
-Não há campo `comprimento`: o datagrama tem de ter exatamente
-`16 + tamanho do tópico + tamanho do payload` bytes.
+### 2.3 Cabeçalho EventCast (UDP, 9 bytes)
 
-### Porque estes tamanhos
+```text
+ byte 0                     bytes 1–4                 bytes 5–8
+┌──────┬─────┬────────────┐ ┌───────────────────────┐ ┌──────────────────┐
+│ tipo │ qos │ reservado  │ │ transmission_id       │ │ session_id       │
+│ 4 b  │ 2 b │ 2 b = 0    │ │ 32 bits               │ │ 32 bits          │
+└──────┴─────┴────────────┘ └───────────────────────┘ └──────────────────┘
+```
 
+| Campo | Bytes | Tamanho | Significado |
+| --- | --- | --- | --- |
+| 1.º byte | 0 | 1 byte | tipo (8 = PUBLISH, 9 = DELIVER, 10 = ACK), qos e reservado (secção 2.1) |
+| transmission_id | 1–4 | 4 bytes | número de sequência deste envio; o ACK repete-o para dizer o que confirma |
+| session_id | 5–8 | 4 bytes | sessão do emissor (PUBLISH, ACK do subscriber) ou do destinatário (DELIVER, ACK do broker) nesse salto |
+
+Não há campo `comprimento`: no UDP cada datagrama já é uma mensagem inteira.
+
+### Porque estes campos e tamanhos
+
+- **Dois cabeçalhos:** TCP e UDP precisam de coisas diferentes, e num cabeçalho
+  fixo cada campo tem de fazer sentido para todas as mensagens que o usam.
+  - O **comprimento** só é preciso no TCP: o TCP é um fluxo de bytes e é o
+    comprimento que diz onde acaba cada mensagem. No UDP o datagrama já tem
+    fronteiras.
+  - O **session_id** só é preciso no UDP: todos os datagramas (incluindo o ACK)
+    o usam para o broker validar a origem. No TCP, a própria ligação já
+    identifica a sessão.
+  - Os **tamanhos do tópico e do payload** só fazem sentido nas mensagens que
+    têm tópico e payload (PUBLISH e DELIVER), por isso não estão no cabeçalho fixo
+    EventCast: estão no cabeçalho variável dessas duas mensagens (secção 3). Assim
+    o ACK não leva campos sempre a zero.
+- **O ACK usa o cabeçalho EventCast:** viaja por UDP e faz parte da fiabilidade do
+  plano de dados. O cabeçalho tem exatamente o que o ACK precisa (o
+  `transmission_id` que confirma e o `session_id`), por isso o ACK tem 9 bytes e
+  nenhum campo vazio.
 - **tipo, 4 bits:** há 10 tipos e 4 bits dão 16 valores.
 - **qos, 2 bits:** só existem os valores 1 e 2. É um indicador de estado, por
   isso vai no cabeçalho; é assim que o recetor sabe a garantia de cada entrega.
-- **comprimento (controlo), 16 bits:** as mensagens de controlo são curtas (a
-  maior leva um texto de até 255 bytes), por isso 16 bits chegam com folga e
-  delimitam as mensagens no stream TCP.
-- **tamanho do tópico, 8 bits:** é o mesmo limite de 255 bytes dos textos.
-- **tamanho do payload, 16 bits:** o maior datagrama UDP tem 65507 bytes e 16 bits
-  representam até 65535.
-- **Sem `comprimento` no cabeçalho de dados:** o datagrama UDP já delimita a
-  mensagem; os dois tamanhos explícitos servem para confirmar que o datagrama
-  tem exatamente os bytes anunciados, nem mais nem menos.
+- **comprimento (SubControl), 16 bits:** o maior corpo de controlo leva um texto
+  de até 255 bytes e mais alguns campos (máximo 262 bytes), por isso 1 byte não
+  chega e 2 bytes chegam com folga.
 - **IDs, 32 bits:** a 20 msg/s, 2³² valores duram 6,8 anos. Os contadores começam
   em 1 e nunca dão a volta: se um se esgotasse, a sessão terminava em vez de
   reutilizar um valor que ainda pudesse estar à espera de ACK.
@@ -168,48 +162,55 @@ Não há campo `comprimento`: o datagrama tem de ter exatamente
 
 ## 3. Conteúdo de cada mensagem
 
-### Mensagens de controlo
+### Mensagens SubControl (TCP)
 
-Cabeçalho de controlo (7 B) seguido do corpo:
+Cabeçalho SubControl (7 B) seguido do corpo:
 
 | Mensagem | Corpo (pela ordem de transmissão) |
 | --- | --- |
 | HELLO | role (1) · porta UDP do cliente (2) · client_id (texto) |
 | WELCOME | session_id (4) · porta UDP do broker (2) · broker_id (texto) |
-| SUBSCRIBE | filtro (texto) |
+| SUBSCRIBE | filtro (texto) — o qos da subscrição está no 1.º byte |
 | UNSUBSCRIBE | filtro (texto) |
 | OK | vazio |
 | ERROR | motivo (texto) |
 | BYE | vazio |
-| ACK | session_id (4) |
 
 Roles: publisher = 1, subscriber = 2, broker = 3 (reservado para a Fase 4).
 
-### Mensagens de dados
+### Mensagens EventCast (UDP)
 
-Cabeçalho de dados (16 B) seguido do tópico e do payload:
+Cabeçalho EventCast (9 B) seguido de:
 
-| Mensagem | Cabeçalho de dados, depois do transmission_id | Tópico | Payload |
-| --- | --- | --- | --- |
-| PUBLISH | session_id (4) · message_id (4) · tamanho do tópico (1) · tamanho do payload (2) | UTF-8, sem prefixo | `reading=N` |
-| DELIVER | igual ao PUBLISH | igual | `reading=N` |
+| Mensagem | Cabeçalho variável | Depois |
+| --- | --- | --- |
+| PUBLISH | message_id (4) · tamanho do tópico (1) · tamanho do payload (2) | tópico (UTF-8) · payload |
+| DELIVER | igual ao PUBLISH | igual |
+| ACK | — | — (só o cabeçalho fixo) |
 
-Todo o datagrama UDP leva o `session_id` da sessão do emissor ou do destinatário
-nesse salto: no cabeçalho de dados (PUBLISH, DELIVER) ou no corpo (ACK).
+| Campo (PUBLISH/DELIVER) | Tamanho | Significado |
+| --- | --- | --- |
+| message_id | 4 bytes | identificador da publicação, de ponta a ponta |
+| tamanho do tópico | 1 byte | número de bytes do tópico (máximo 255) |
+| tamanho do payload | 2 bytes | número de bytes do payload |
+| tópico | variável | `regiao/estacao/metrica` em UTF-8 |
+| payload | variável | conteúdo opaco (`reading=N`) |
+
+O datagrama de um PUBLISH ou DELIVER tem de ter exatamente
+`9 + 7 + tamanho do tópico + tamanho do payload` bytes; um ACK tem exatamente 9.
 
 ### O payload
 
-O payload é **o conteúdo que vem depois do tópico**, e o seu tamanho está no campo
-tamanho do payload do cabeçalho de dados. O publisher gera um conteúdo sintético:
-o texto `reading=` seguido do número da leitura **dentro daquele fluxo**
-(1, 2, …, `count`), em UTF-8. Tem `8 + número de algarismos` bytes: `reading=1`
-são 9 bytes, `72 65 61 64 69 6e 67 3d 31`.
+O payload vem depois do tópico, e o seu tamanho está no campo tamanho do payload.
+O publisher gera um conteúdo sintético: o texto `reading=` seguido do número da
+leitura **dentro daquele fluxo** (1, 2, …, `count`), em UTF-8. Tem
+`8 + número de algarismos` bytes: `reading=1` são 9 bytes,
+`72 65 61 64 69 6e 67 3d 31`.
 
 O payload é opaco: o broker copia-o do PUBLISH para o DELIVER sem o ler, e nada
 no protocolo (encaminhamento, ACK, retransmissão, deduplicação) depende do seu
 conteúdo; só o tamanho é usado, para validar o datagrama. A publicação é
-identificada pelo par tópico + `message_id`, que estão no cabeçalho (o
-`message_id` no cabeçalho fixo de dados, o tópico no cabeçalho variável).
+identificada pelo par tópico + `message_id`, que estão no cabeçalho variável.
 
 ## 4. Sequência completa, byte a byte
 
@@ -259,7 +260,8 @@ Abre a sessão: diz quem é o cliente e em que porta UDP vai receber.
 07 62 72 6f 6b 65 72 31   broker_id = "broker1"
 ```
 
-É assim que o cliente descobre a porta UDP do broker (só conhece `broker_control`).
+É assim que o cliente descobre a porta UDP do broker (só conhece `broker_control`)
+e o `session_id` que vai pôr em todos os seus datagramas.
 
 ### (3) SUBSCRIBE — subscriber → broker, TCP, 15 bytes
 
@@ -281,26 +283,26 @@ Um por cada linha `subscribe` e por cada `at … subscribe=`.
 ### (7) PUBLISH — publisher → broker, UDP, 48 bytes
 
 ```text
-88                  tipo 8 (PUBLISH), qos 2 → 1000 10 00
-00 00 00 01         transmission_id = 1
-00 00 00 11         session_id do publisher
-00 00 00 01         message_id = 1
-17                  tamanho do tópico = 23 bytes
-00 09               tamanho do payload = 9 bytes
+88                  tipo 8 (PUBLISH), qos 2 → 1000 10 00      ┐
+00 00 00 01         transmission_id = 1                       │ cabeçalho EventCast (9 B)
+00 00 00 11         session_id do publisher                   ┘
+00 00 00 01         message_id = 1                            ┐
+17                  tamanho do tópico = 23 bytes              │ cabeçalho variável (7 B)
+00 09               tamanho do payload = 9 bytes              ┘
 6e 6f … 79          tópico = "north/station7/humidity" (23 bytes)
 72 65 61 64 69 6e 67 3d 31   PAYLOAD = "reading=1"
 ```
 
-Cabeçalho de dados: 16 bytes. Total: 16 + 23 + 9 = 48 bytes, dos quais 9 são payload.
+Total: 9 + 7 + 23 + 9 = 48 bytes, dos quais 9 são payload.
 
-### (8) ACK — broker → publisher, UDP, 11 bytes
+### (8) ACK — broker → publisher, UDP, 9 bytes
 
 ```text
-a0  00 04  00 00 00 01  00 00 00 11     ACK do tx=1, sessão do publisher
+a0  00 00 00 01  00 00 00 11     tipo 10 (ACK), confirma o tx=1, sessão do publisher
 ```
 
 Significa "o broker aceitou a publicação" e passou a ser responsável por a entregar.
-Não significa que os subscritores já a receberam.
+Não significa que os subscribers já a receberam.
 
 ### (9) DELIVER — broker → subscriber, UDP, 48 bytes
 
@@ -315,10 +317,10 @@ Não significa que os subscritores já a receberam.
 72 65 61 64 69 6e 67 3d 31   payload ← igual (copiado sem ser lido)
 ```
 
-### (10) ACK — subscriber → broker, UDP, 11 bytes
+### (10) ACK — subscriber → broker, UDP, 9 bytes
 
 ```text
-a0  00 04  00 00 00 01  00 00 00 22     ACK do tx=1, sessão do subscriber
+a0  00 00 00 01  00 00 00 22     tipo 10 (ACK), confirma o tx=1, sessão do subscriber
 ```
 
 ### (11) UNSUBSCRIBE, ERROR e BYE
@@ -333,42 +335,42 @@ a0  00 04  00 00 00 01  00 00 00 22     ACK do tx=1, sessão do subscriber
 
 | ID | Quem escolhe | Âmbito | Onde vai |
 | --- | --- | --- | --- |
-| `transmission_id` | cada emissor, contador próprio a partir de 1 | um salto | cabeçalho fixo (controlo ou dados) |
-| `session_id` | o broker, aleatório, no WELCOME | uma sessão cliente ↔ broker | WELCOME, PUBLISH, DELIVER, ACK |
-| `message_id` | o publisher, contador a partir de 1 | de ponta a ponta | PUBLISH, DELIVER e logs |
+| `transmission_id` | cada emissor, contador próprio a partir de 1 | um salto | cabeçalho fixo (SubControl e EventCast) |
+| `session_id` | o broker, aleatório, no WELCOME | uma sessão cliente ↔ broker | corpo do WELCOME; cabeçalho EventCast |
+| `message_id` | o publisher, contador a partir de 1 | de ponta a ponta | cabeçalho variável do PUBLISH/DELIVER e logs |
 
 Contadores de `transmission_id`: os pedidos TCP de cada cliente (HELLO = 1,
 SUBSCRIBE = 2, …); os PUBLISH do publisher; os DELIVER do broker, **um contador
 por subscriber**. Respostas (WELCOME, OK, ERROR) e ACKs não têm contador:
 repetem o `transmission_id` do que respondem ou confirmam.
 
-O broker troca o `session_id` e o `transmission_id` ao encaminhar (no cabeçalho de
-dados ficam em posições fixas, bytes 5–8 e 1–4); o `message_id`, o tópico, o
-payload e os dois tamanhos chegam ao subscriber inalterados. O par tópico + `message_id`
-identifica uma publicação, porque dois publishers nunca partilham um tópico.
+O broker troca o `session_id` e o `transmission_id` ao encaminhar (ambos no
+cabeçalho EventCast); o `message_id`, o tópico, o payload e os dois tamanhos
+chegam ao subscriber inalterados. O par tópico + `message_id` identifica uma
+publicação, porque dois publishers nunca partilham um tópico.
 
 ## 6. Validação e mensagens truncadas
 
-Uma mensagem é rejeitada se: o tipo não existir (0 ou 11–15), os bits reservados
-não forem 0, o qos não for válido para o tipo (1/2 em SUBSCRIBE, PUBLISH, DELIVER;
-0 nos outros), um campo terminar antes do fim, sobrarem bytes, um texto não for
-UTF-8 válido, ou um tópico/filtro não cumprir as regras do enunciado.
+Uma mensagem é rejeitada se: o tipo não existir (0 ou 11–15) ou não pertencer ao
+protocolo por onde chegou, os bits reservados não forem 0, o qos não for válido para
+o tipo (1/2 em SUBSCRIBE, PUBLISH, DELIVER; 0 nos outros), um campo terminar antes
+do fim, sobrarem bytes, um texto não for UTF-8 válido, ou um tópico/filtro não
+cumprir as regras do enunciado.
 
-- **UDP:** cada datagrama é exatamente uma mensagem, e o 1.º byte diz que cabeçalho
-  esperar. Para PUBLISH e DELIVER (tipos 8 e 9) são precisos pelo menos 16 bytes e o
-  tamanho tem de ser exatamente 16 + tamanho do tópico + tamanho do payload. Para
-  as mensagens de controlo (no UDP, o ACK) são precisos pelo menos 7 bytes e o
-  tamanho tem de ser 7 + comprimento. Um datagrama que não cumpra isto é
-  descartado sem afetar outras sessões.
+- **UDP:** cada datagrama é exatamente uma mensagem EventCast. Com menos de 9 bytes
+  é descartado. Um ACK tem de ter exatamente 9 bytes; um PUBLISH ou DELIVER tem de
+  ter exatamente `9 + 7 + tamanho do tópico + tamanho do payload`. Um datagrama
+  que não cumpra isto é descartado sem afetar outras sessões.
 - **TCP:** o TCP pode partir ou juntar mensagens. Se ainda não chegaram os 7 bytes
-  do cabeçalho ou o corpo todo, `pop_frame` **espera por mais bytes** (uma leitura
-  parcial é normal num stream). Um cabeçalho inválido (incluindo um tipo de dados,
-  8 ou 9, que só circula em UDP) fecha essa ligação; um corpo inválido num pedido
-  completo recebe ERROR.
+  do cabeçalho ou o corpo todo, `pop_control_frame` **espera por mais bytes** (uma
+  leitura parcial é normal num stream). Um cabeçalho inválido (incluindo um tipo
+  EventCast, que só circula em UDP) fecha essa ligação; um corpo inválido num
+  pedido completo recebe ERROR.
 
-Um datagrama só é aceite pelo broker se a sessão, o papel e o IP/porta de origem
-corresponderem ao que foi estabelecido no HELLO/WELCOME. O cliente só aceita UDP
-vindo do IP/porta do broker aprendidos no WELCOME. Não é autenticação criptográfica.
+Um datagrama só é aceite pelo broker se o `session_id` do cabeçalho corresponder a
+uma sessão ativa com o papel certo e o IP/porta de origem registados no
+HELLO/WELCOME. O cliente só aceita datagramas vindos do IP/porta do broker
+aprendidos no WELCOME e com o seu `session_id`. Não é autenticação criptográfica.
 
 ## 7. Sessão
 

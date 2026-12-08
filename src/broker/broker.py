@@ -10,9 +10,9 @@ import time
 
 from config import BrokerConfig
 from protocol import (
-    Kind, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL, ProtocolError, ack_body,
-    decode_datagram, encode_frame, error_body, matches, parse_ack, parse_filter,
-    parse_hello, parse_publication, pop_frame, publication_body, welcome_body,
+    Kind, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL, ProtocolError, ack_packet,
+    decode_datagram, encode_control, error_body, matches, parse_filter, parse_hello,
+    parse_publication, pop_control_frame, publication_packet, welcome_body,
 )
 
 MAX_CONTROL_BUFFER = 1024 * 1024
@@ -133,7 +133,7 @@ class Broker:
             self.selector.modify(client.sock, mask, client)
 
     def _reply(self, client, kind, transmission_id, body=b""):
-        client.outgoing.extend(encode_frame(kind, transmission_id, body))
+        client.outgoing.extend(encode_control(kind, transmission_id, body))
         if len(client.outgoing) > MAX_CONTROL_BUFFER:
             self._disconnect(client)
         else:
@@ -154,7 +154,7 @@ class Broker:
                 if data:
                     client.incoming.extend(data)
                     while not client.closing and client.sock in self.clients:
-                        frame = pop_frame(client.incoming)
+                        frame = pop_control_frame(client.incoming)
                         if frame is None:
                             break
                         self._control_message(client, frame)
@@ -239,14 +239,13 @@ class Broker:
                 break
             try:
                 frame = decode_datagram(data)
+                # The session_id in the EventCast header finds the sender's session.
+                client = self.sessions.get(frame.session_id)
                 if frame.kind == Kind.PUBLISH:
-                    publication = parse_publication(frame)
-                    client = self.sessions.get(publication.session_id)
                     if not self._valid_sender(client, address, Role.PUBLISHER):
                         continue
-                    self._publish(client, frame.transmission_id, publication)
+                    self._publish(client, frame.transmission_id, parse_publication(frame))
                 elif frame.kind == Kind.ACK:
-                    client = self.sessions.get(parse_ack(frame.body))
                     if not self._valid_sender(client, address, Role.SUBSCRIBER):
                         continue
                     if frame.transmission_id in client.pending:
@@ -279,9 +278,9 @@ class Broker:
                 qos = min(publication.qos, max(guarantees))
                 txid = subscriber.next_transmission_id
                 subscriber.next_transmission_id += 1
-                packet = encode_frame(Kind.DELIVER, txid, publication_body(
-                    subscriber.session_id, publication.message_id,
-                    publication.topic, publication.payload), qos)
+                packet = publication_packet(
+                    Kind.DELIVER, txid, subscriber.session_id, qos,
+                    publication.message_id, publication.topic, publication.payload)
                 subscriber.pending[txid] = Pending(packet, publication.topic, now)
                 if subscriber.waiting_since is None:
                     subscriber.waiting_since = now
@@ -289,8 +288,7 @@ class Broker:
             if publication.qos == 2:
                 publisher.seen.add(identity)
         # A publisher ACK means accepted by the broker, not all recipients finished.
-        self._send_udp(encode_frame(Kind.ACK, transmission_id,
-                                   ack_body(publisher.session_id)), publisher.endpoint)
+        self._send_udp(ack_packet(transmission_id, publisher.session_id), publisher.endpoint)
 
     def _timers(self, now):
         for client in list(self.sessions.values()):

@@ -7,7 +7,7 @@ import time
 
 from protocol import (
     Kind, MAX_DATAGRAM, MAX_ID, ProtocolError, decode_datagram,
-    encode_frame, hello_body, parse_error, parse_welcome, pop_frame,
+    encode_control, hello_body, parse_error, parse_welcome, pop_control_frame,
 )
 
 CONNECT_TIMEOUT = 10.0
@@ -95,7 +95,7 @@ class NetworkClient:
             raise ProtocolError("control ID exhausted; start a new session")
         txid = self.next_control_id
         self.next_control_id += 1
-        self.outgoing.extend(encode_frame(kind, txid, body, qos))
+        self.outgoing.extend(encode_control(kind, txid, body, qos))
         if len(self.outgoing) > MAX_CONTROL_BUFFER:
             raise ProtocolError("too many queued control requests")
         self.requests[txid] = (kind, time.monotonic() + CONTROL_TIMEOUT)
@@ -128,7 +128,7 @@ class NetworkClient:
             if data:
                 self.incoming.extend(data)
                 while True:
-                    frame = pop_frame(self.incoming)
+                    frame = pop_control_frame(self.incoming)
                     if frame is None:
                         break
                     self._control_message(frame)
@@ -175,7 +175,10 @@ class NetworkClient:
             if source != self.data_address:
                 continue
             try:
-                self._datagram(decode_datagram(raw))
+                frame = decode_datagram(raw)
+                # Every EventCast message carries the session in its header.
+                if frame.session_id == self.session_id:
+                    self._datagram(frame)
             except ProtocolError:
                 continue
 
@@ -193,7 +196,7 @@ class NetworkClient:
         if self.tcp is not None and self.ready and self.next_control_id <= MAX_ID:
             try:
                 # Preserve framing if a control message was only partially sent.
-                goodbye = encode_frame(Kind.BYE, self.next_control_id)
+                goodbye = encode_control(Kind.BYE, self.next_control_id)
                 self.tcp.send(self.outgoing + goodbye)
             except OSError:
                 pass

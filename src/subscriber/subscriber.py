@@ -2,7 +2,7 @@
 
 from client import NetworkClient
 from protocol import (
-    Kind, Role, ack_body, encode_frame, filter_body, matches, parse_publication,
+    Kind, Role, ack_packet, filter_body, matches, parse_publication,
 )
 
 
@@ -41,8 +41,6 @@ class Subscriber(NetworkClient):
         if frame.kind != Kind.DELIVER:
             return
         publication = parse_publication(frame)
-        if publication.session_id != self.session_id:
-            return
         interested = any(matches(publication.topic, f) for f in self.subscriptions)
         identity = (publication.topic, publication.message_id)
         if interested and (publication.qos == 1 or identity not in self.seen):
@@ -51,5 +49,4 @@ class Subscriber(NetworkClient):
                 self.seen.add(identity)
         # ACK duplicates and in-flight data cancelled by a recent unsubscribe too.
         # Flush precedes ACK: acceptance must mean the log line already exists.
-        self._send_udp(encode_frame(Kind.ACK, frame.transmission_id,
-                                    ack_body(self.session_id)))
+        self._send_udp(ack_packet(frame.transmission_id, self.session_id))

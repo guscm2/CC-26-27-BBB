@@ -62,76 +62,106 @@ if config.peers:
     raise ValueError("peer connections belong to phase 4 and are not implemented")
 ```
 
-## 2. Representação binária comum
+## 2. Representação binária: dois cabeçalhos
 
-Todas as mensagens começam com um cabeçalho de 7 bytes. Os campos numéricos são
-*unsigned* e big-endian (ordem de rede). O primeiro byte junta o tipo (4 bits), o
-qos (2 bits) e 2 bits reservados a zero:
+Cada protocolo tem o seu cabeçalho fixo: **SubControl (TCP, 7 bytes)** e
+**EventCast (UDP, 9 bytes)**. Os campos numéricos são *unsigned* e big-endian
+(ordem de rede). Os dois começam pelo mesmo byte, que junta o tipo (4 bits), o qos
+(2 bits) e 2 bits reservados a zero. Em cada cabeçalho fixo só estão campos que
+fazem sentido para todas as mensagens que o usam.
 
 ```python
-HEADER_SIZE = 7
+CONTROL_HEADER_SIZE = 7
+EVENT_HEADER_SIZE = 9
 
 first = (kind << 4) | (qos << 2)
-return uint(first, 1) + uint(len(body), 2) + uint(transmission_id, 4) + body
+
+# SubControl: 1.º byte · comprimento do corpo (2) · transmission_id (4) · corpo
+first + uint(len(body), 2) + uint(transmission_id, 4) + body
+
+# EventCast: 1.º byte · transmission_id (4) · session_id (4) · resto
+first + uint(transmission_id, 4) + uint(session_id, 4) + body
 ```
 
-| Bits / bytes | Campo |
-| --- | --- |
-| byte 0, bits 7–4 | tipo (`Kind`, 1–10) |
-| byte 0, bits 3–2 | qos (1 ou 2 em SUBSCRIBE/PUBLISH/DELIVER, 0 nos restantes) |
-| byte 0, bits 1–0 | reservado, sempre 0 |
-| bytes 1–2 | comprimento do corpo em bytes |
-| bytes 3–6 | `transmission_id` |
+| Cabeçalho | Bytes | Campo |
+| --- | --- | --- |
+| ambos | byte 0, bits 7–4 | tipo (`Kind`, 1–7 SubControl, 8–10 EventCast) |
+| ambos | byte 0, bits 3–2 | qos (1 ou 2 em SUBSCRIBE/PUBLISH/DELIVER, 0 nos restantes) |
+| ambos | byte 0, bits 1–0 | reservado, sempre 0 |
+| SubControl | bytes 1–2 | comprimento do corpo em bytes |
+| SubControl | bytes 3–6 | `transmission_id` |
+| EventCast | bytes 1–4 | `transmission_id` |
+| EventCast | bytes 5–8 | `session_id` |
 
 O `transmission_id` identifica uma transmissão **num salto**. Não é o mesmo que
 o `message_id`: o primeiro associa ACKs a um datagrama; o segundo identifica a
 publicação lógica e mantém-se desde o publisher até ao subscriber.
 
-O tamanho no cabeçalho permite encontrar o fim de uma frame sem delimitadores
-(que poderiam ocorrer no `payload`). Antes de interpretar um corpo, `read_header`
-valida tipo conhecido, bits reservados, qos coerente com o tipo e limite de tamanho. No corpo, cada
-descodificador chama `Reader.finish()`: bytes residuais também são erro, evitando
-aceitar extensões ou campos silenciosamente ignorados.
+Ao ler o primeiro byte, `_read_first_byte` valida o tipo (tem de existir e de
+pertencer ao protocolo por onde chegou), os bits reservados e o qos coerente com o
+tipo. No corpo, cada descodificador chama `Reader.finish()`: bytes residuais também
+são erro, evitando aceitar extensões ou campos silenciosamente ignorados.
 
 ### TCP não preserva limites de mensagens
 
-Uma chamada `recv()` pode conter parte de uma mensagem ou várias. `pop_frame`
-retira somente uma frame completa e mantém os bytes restantes no `bytearray`:
+O comprimento do corpo, no cabeçalho SubControl, permite encontrar o fim de cada
+mensagem sem delimitadores. Uma chamada `recv()` pode conter parte de uma mensagem
+ou várias. `pop_control_frame` retira somente uma mensagem completa e mantém os bytes
+restantes no `bytearray`:
 
 ```python
-def pop_frame(buffer):
-    if len(buffer) < HEADER_SIZE:
+def pop_control_frame(buffer):
+    if len(buffer) < CONTROL_HEADER_SIZE:
         return None
-    kind, qos, size, transmission_id = read_header(buffer)
-    end = HEADER_SIZE + size
+    kind, qos, size, transmission_id = read_control_header(buffer)
+    end = CONTROL_HEADER_SIZE + size
     if len(buffer) < end:
         return None
-    frame = Frame(kind, qos, transmission_id, bytes(buffer[HEADER_SIZE:end]))
+    frame = ControlFrame(kind, qos, transmission_id, bytes(buffer[CONTROL_HEADER_SIZE:end]))
     del buffer[:end]
     return frame
 ```
 
 Logo, fragmentação TCP não é tratada como erro: o processo espera pelos bytes em
-falta. Depois de uma frame completa, o ciclo chama `pop_frame` novamente, tratando
-coalescência de várias mensagens na mesma leitura.
+falta. Depois de uma mensagem completa, o ciclo chama `pop_control_frame` novamente,
+tratando coalescência de várias mensagens na mesma leitura. Um tipo EventCast a
+chegar por TCP é um cabeçalho inválido e fecha a ligação.
 
-Também não se pressupõe que `send()` envie uma frame inteira. Em sockets não
+Também não se pressupõe que `send()` envie uma mensagem inteira. Em sockets não
 bloqueantes pode aceitar só um prefixo; o sufixo fica em `outgoing` até existir
-novo `EVENT_WRITE`. Assim não se corta uma frame de controlo a meio. O limite de
+novo `EVENT_WRITE`. Assim não se corta uma mensagem de controlo a meio. O limite de
 1 MiB nas filas de controlo limita a memória acumulada por um par lento; no
 broker, excesso de saída fecha apenas a sessão que o causou.
 
 ### UDP preserva o datagrama
 
-Em UDP cada datagrama deve ser exatamente uma mensagem completa. Comprimento a
-menos ou bytes extra invalidam-no:
+Em UDP cada datagrama é exatamente uma mensagem EventCast, por isso o cabeçalho
+EventCast não precisa de comprimento. `decode_datagram` lê o cabeçalho fixo; o ACK
+não pode ter mais nada a seguir:
 
 ```python
 def decode_datagram(data):
-    kind, qos, size, transmission_id = read_header(data)
-    if len(data) != HEADER_SIZE + size:
-        raise ProtocolError("datagram length mismatch")
-    return Frame(kind, qos, transmission_id, bytes(data[HEADER_SIZE:]))
+    if len(data) < EVENT_HEADER_SIZE:
+        raise ProtocolError("truncated header")
+    kind, qos = _read_first_byte(data[0], EVENT_KINDS, "EventCast")
+    transmission_id = int.from_bytes(data[1:5], "big")
+    session_id = int.from_bytes(data[5:9], "big")
+    body = bytes(data[EVENT_HEADER_SIZE:])
+    if kind == Kind.ACK and body:
+        raise ProtocolError("ACK has no body")
+    return EventFrame(kind, qos, transmission_id, session_id, body)
+```
+
+No PUBLISH e no DELIVER, `parse_publication` lê o cabeçalho variável — `message_id`
+(4), tamanho do tópico (1), tamanho do payload (2) — e depois o tópico e o payload.
+O datagrama tem de ter exatamente os bytes anunciados: a menos ou a mais, é erro.
+
+```python
+reader = Reader(frame.body)
+message_id, topic_size, payload_size = reader.number(4), reader.number(1), reader.number(2)
+topic = _decode_text(reader.take(topic_size))
+payload = reader.take(payload_size)
+reader.finish()
 ```
 
 O limite é `65507` bytes, o máximo de payload UDP IPv4. Na prática os payloads
@@ -249,36 +279,40 @@ def _valid_sender(client, address, role):
             and client.role == role and client.endpoint == address)
 ```
 
-No caminho de `PUBLISH`, a sessão indicada no corpo escolhe o candidato; só depois
-esta verificação permite encaminhar:
+O `session_id` do cabeçalho EventCast escolhe o candidato; só depois esta
+verificação permite encaminhar um `PUBLISH`:
 
 ```python
-publication = parse_publication(frame)
-client = self.sessions.get(publication.session_id)
-if not self._valid_sender(client, address, Role.PUBLISHER):
-    continue
-self._publish(client, frame.transmission_id, publication)
+frame = decode_datagram(data)
+client = self.sessions.get(frame.session_id)
+if frame.kind == Kind.PUBLISH:
+    if not self._valid_sender(client, address, Role.PUBLISHER):
+        continue
+    self._publish(client, frame.transmission_id, parse_publication(frame))
 ```
 
 Para `ACK`, o `session_id` aponta para um subscriber e o ACK só remove a entrega
 cujo `transmission_id` está efetivamente pendente:
 
 ```python
-client = self.sessions.get(parse_ack(frame.body))
-if not self._valid_sender(client, address, Role.SUBSCRIBER):
-    continue
-if frame.transmission_id in client.pending:
-    del client.pending[frame.transmission_id]
+elif frame.kind == Kind.ACK:
+    if not self._valid_sender(client, address, Role.SUBSCRIBER):
+        continue
+    if frame.transmission_id in client.pending:
+        del client.pending[frame.transmission_id]
 ```
 
 O cliente faz a verificação simétrica: descarta qualquer datagrama UDP que não
-venha do endereço e porto aprendidos no `WELCOME`.
+venha do endereço e porto aprendidos no `WELCOME`, ou que não traga o seu
+`session_id` no cabeçalho.
 
 ```python
 raw, source = self.udp.recvfrom(MAX_DATAGRAM + 1)
 if source != self.data_address:
     continue
-self._datagram(decode_datagram(raw))
+frame = decode_datagram(raw)
+if frame.session_id == self.session_id:
+    self._datagram(frame)
 ```
 
 Isto evita aceitar tráfego casual ou ACKs de outra sessão, mas não é autenticação
@@ -300,7 +334,7 @@ resposta ou exceder 10 segundos:
 ```python
 txid = self.next_control_id
 self.next_control_id += 1
-self.outgoing.extend(encode_frame(kind, txid, body))
+self.outgoing.extend(encode_control(kind, txid, body, qos))
 self.requests[txid] = (kind, time.monotonic() + CONTROL_TIMEOUT)
 ```
 
@@ -359,8 +393,8 @@ message_id, txid = self.next_message_id, self.next_transmission_id
 self.next_message_id += 1
 self.next_transmission_id += 1
 payload = f"reading={generated + 1}".encode("utf-8")
-packet = encode_frame(Kind.PUBLISH, txid, publication_body(
-    self.session_id, message_id, flow.topic, payload), flow.qos)
+packet = publication_packet(Kind.PUBLISH, txid, self.session_id, flow.qos,
+                            message_id, flow.topic, payload)
 ```
 
 - `message_id`: identidade lógica do evento, preservada através do broker;
@@ -399,9 +433,9 @@ Para cada subscriber, o broker cria um `txid` de entrega independente e troca o
 ```python
 txid = subscriber.next_transmission_id
 subscriber.next_transmission_id += 1
-packet = encode_frame(Kind.DELIVER, txid, publication_body(
-    subscriber.session_id, publication.message_id,
-    publication.topic, publication.payload), qos)
+packet = publication_packet(
+    Kind.DELIVER, txid, subscriber.session_id, qos,
+    publication.message_id, publication.topic, publication.payload)
 subscriber.pending[txid] = Pending(packet, publication.topic, now)
 self._send_udp(packet, subscriber.endpoint)
 ```
@@ -432,8 +466,7 @@ Não espera que os subscribers confirmem:
 
 ```python
 # A publisher ACK means accepted by the broker, not all recipients finished.
-self._send_udp(encode_frame(Kind.ACK, transmission_id,
-                             ack_body(publisher.session_id)), publisher.endpoint)
+self._send_udp(ack_packet(transmission_id, publisher.session_id), publisher.endpoint)
 ```
 
 ### G1: pelo menos uma vez
@@ -474,8 +507,7 @@ if interested and (publication.qos == 1 or identity not in self.seen):
     self._write_log(publication.topic, publication.message_id)
     if publication.qos == 2:
         self.seen.add(identity)
-self._send_udp(encode_frame(Kind.ACK, frame.transmission_id,
-                             ack_body(self.session_id)))
+self._send_udp(ack_packet(frame.transmission_id, self.session_id))
 ```
 
 O `flush` no `_write_log` ocorre antes do ACK. Portanto, receber um ACK de

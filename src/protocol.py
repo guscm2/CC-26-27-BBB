@@ -1,21 +1,35 @@
-"""Binary SubControl/EventCast wire format; see docs/protocol.md.
+"""Binary SubControl (TCP) and EventCast (UDP) formats; see docs/protocol.md.
 
-Fixed header (7 bytes), the same on TCP and UDP:
+Each protocol has its own fixed header. Both start with the same byte:
 
-    byte 0     : type (4 high bits) | qos (2 bits) | reserved (2 low bits, always 0)
-    bytes 1-2  : body length
-    bytes 3-6  : transmission_id
+    byte 0 : type (4 high bits) | qos (2 bits) | reserved (2 low bits, always 0)
 
-All integers are unsigned big endian. A text field is 1 length byte followed by
-that many UTF-8 bytes. IDs (transmission, session, message) use 4 bytes.
+SubControl header, TCP only (7 bytes):
+    byte 0     : type | qos | reserved
+    bytes 1-2  : body length (delimits messages in the TCP stream)
+    bytes 3-6  : transmission_id (links a reply to its request)
+
+EventCast header, UDP only (9 bytes):
+    byte 0     : type | qos | reserved
+    bytes 1-4  : transmission_id (sequence number confirmed by the ACK)
+    bytes 5-8  : session_id
+
+After the EventCast header, PUBLISH and DELIVER carry message_id (4),
+topic length (1), payload length (2), the topic and the payload. ACK carries
+nothing else.
+
+All integers are unsigned big endian. A text field is 1 length byte followed
+by that many UTF-8 bytes. IDs (transmission, session, message) use 4 bytes.
 """
 
 from dataclasses import dataclass
 from enum import IntEnum
 
-HEADER_SIZE = 7
+CONTROL_HEADER_SIZE = 7
+EVENT_HEADER_SIZE = 9
+PUBLICATION_FIELDS_SIZE = 7              # message_id (4) + topic length (1) + payload length (2)
 MAX_DATAGRAM = 65507                     # largest UDP payload over IPv4
-MAX_BODY = MAX_DATAGRAM - HEADER_SIZE    # fits in the 2-byte length field
+MAX_CONTROL_BODY = 0xFFFF                # fits in the 2-byte length field
 MAX_ID = (1 << 32) - 1                   # every ID is 4 bytes; counters never wrap
 MAX_TEXT = 255                           # a text length is 1 byte
 RETRY_INTERVAL = 0.25                    # UDP retransmission timer (seconds)
@@ -40,7 +54,9 @@ class Kind(IntEnum):
     ACK = 10
 
 
-# Only these types carry a QoS (1 or 2) in the header; all others carry 0.
+CONTROL_KINDS = frozenset(k for k in Kind if k <= Kind.BYE)
+EVENT_KINDS = frozenset({Kind.PUBLISH, Kind.DELIVER, Kind.ACK})
+# Only these types carry a QoS (1 or 2) in the first byte; all others carry 0.
 KINDS_WITH_QOS = frozenset({Kind.SUBSCRIBE, Kind.PUBLISH, Kind.DELIVER})
 
 
@@ -68,6 +84,13 @@ def text(value):
     return uint(len(data), 1) + data
 
 
+def _decode_text(data):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError("invalid UTF-8") from exc
+
+
 class Reader:
     def __init__(self, data):
         self.data = data
@@ -85,25 +108,23 @@ class Reader:
         return int.from_bytes(self.take(size), "big")
 
     def text(self):
-        try:
-            return self.take(self.number(1)).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ProtocolError("invalid UTF-8") from exc
-
-    def rest(self):
-        return self.take(len(self.data) - self.offset)
+        return _decode_text(self.take(self.number(1)))
 
     def finish(self):
         if self.offset != len(self.data):
             raise ProtocolError("unexpected trailing bytes")
 
 
-@dataclass(frozen=True)
-class Frame:
-    kind: Kind
-    qos: int
-    transmission_id: int
-    body: bytes
+# --- First byte (common to both headers) -------------------------------------
+
+def _kind(kind, allowed, protocol):
+    try:
+        kind = Kind(kind)
+    except ValueError as exc:
+        raise ProtocolError("unknown message type") from exc
+    if kind not in allowed:
+        raise ProtocolError(f"{kind.name} is not a {protocol} message")
+    return kind
 
 
 def _check_qos(kind, qos):
@@ -112,58 +133,59 @@ def _check_qos(kind, qos):
         raise ProtocolError(f"invalid QoS {qos} for {kind.name}")
 
 
-def encode_frame(kind, transmission_id, body=b"", qos=0):
-    try:
-        kind = Kind(kind)
-    except ValueError as exc:
-        raise ProtocolError("unknown message type") from exc
+def _first_byte(kind, qos, allowed, protocol):
+    kind = _kind(kind, allowed, protocol)
     _check_qos(kind, qos)
-    if len(body) > MAX_BODY:
-        raise ProtocolError("body too large")
-    first = (kind << 4) | (qos << 2)
-    return uint(first, 1) + uint(len(body), 2) + uint(transmission_id, 4) + body
+    return uint((kind << 4) | (qos << 2), 1)
 
 
-def read_header(data):
-    """Return (kind, qos, body length, transmission_id) from the first 7 bytes."""
-    if len(data) < HEADER_SIZE:
-        raise ProtocolError("truncated header")
-    first = data[0]
+def _read_first_byte(first, allowed, protocol):
     if first & 0b11:
         raise ProtocolError("reserved header bits must be zero")
-    try:
-        kind = Kind(first >> 4)
-    except ValueError as exc:
-        raise ProtocolError("unknown message type") from exc
+    kind = _kind(first >> 4, allowed, protocol)
     qos = (first >> 2) & 0b11
     _check_qos(kind, qos)
-    size = int.from_bytes(data[1:3], "big")
-    if size > MAX_BODY:
+    return kind, qos
+
+
+# --- SubControl (TCP) --------------------------------------------------------
+
+@dataclass(frozen=True)
+class ControlFrame:
+    kind: Kind
+    qos: int
+    transmission_id: int
+    body: bytes
+
+
+def encode_control(kind, transmission_id, body=b"", qos=0):
+    first = _first_byte(kind, qos, CONTROL_KINDS, "SubControl")
+    if len(body) > MAX_CONTROL_BODY:
         raise ProtocolError("body too large")
+    return first + uint(len(body), 2) + uint(transmission_id, 4) + body
+
+
+def read_control_header(data):
+    """Return (kind, qos, body length, transmission_id) from the first 7 bytes."""
+    if len(data) < CONTROL_HEADER_SIZE:
+        raise ProtocolError("truncated header")
+    kind, qos = _read_first_byte(data[0], CONTROL_KINDS, "SubControl")
+    size = int.from_bytes(data[1:3], "big")
     return kind, qos, size, int.from_bytes(data[3:7], "big")
 
 
-def decode_datagram(data):
-    kind, qos, size, transmission_id = read_header(data)
-    if len(data) != HEADER_SIZE + size:
-        raise ProtocolError("datagram length mismatch")
-    return Frame(kind, qos, transmission_id, bytes(data[HEADER_SIZE:]))
-
-
-def pop_frame(buffer):
-    """Consume one complete TCP frame, leaving partial/coalesced frames intact."""
-    if len(buffer) < HEADER_SIZE:
+def pop_control_frame(buffer):
+    """Consume one complete TCP message, leaving partial/coalesced data intact."""
+    if len(buffer) < CONTROL_HEADER_SIZE:
         return None
-    kind, qos, size, transmission_id = read_header(buffer)
-    end = HEADER_SIZE + size
+    kind, qos, size, transmission_id = read_control_header(buffer)
+    end = CONTROL_HEADER_SIZE + size
     if len(buffer) < end:
         return None
-    frame = Frame(kind, qos, transmission_id, bytes(buffer[HEADER_SIZE:end]))
+    frame = ControlFrame(kind, qos, transmission_id, bytes(buffer[CONTROL_HEADER_SIZE:end]))
     del buffer[:end]
     return frame
 
-
-# --- SubControl bodies -------------------------------------------------------
 
 def hello_body(role, data_port, client_id):
     return uint(role, 1) + uint(data_port, 2) + text(client_id)
@@ -220,6 +242,77 @@ def parse_error(body):
     return reason
 
 
+# --- EventCast (UDP) ---------------------------------------------------------
+
+@dataclass(frozen=True)
+class EventFrame:
+    kind: Kind
+    qos: int
+    transmission_id: int
+    session_id: int
+    body: bytes
+
+
+def encode_event(kind, transmission_id, session_id, body=b"", qos=0):
+    first = _first_byte(kind, qos, EVENT_KINDS, "EventCast")
+    packet = first + uint(transmission_id, 4) + uint(session_id, 4) + body
+    if len(packet) > MAX_DATAGRAM:
+        raise ProtocolError("datagram too large")
+    return packet
+
+
+def decode_datagram(data):
+    """One UDP datagram is exactly one EventCast message."""
+    if len(data) < EVENT_HEADER_SIZE:
+        raise ProtocolError("truncated header")
+    if len(data) > MAX_DATAGRAM:
+        raise ProtocolError("datagram too large")
+    kind, qos = _read_first_byte(data[0], EVENT_KINDS, "EventCast")
+    transmission_id = int.from_bytes(data[1:5], "big")
+    session_id = int.from_bytes(data[5:9], "big")
+    body = bytes(data[EVENT_HEADER_SIZE:])
+    if kind == Kind.ACK and body:
+        raise ProtocolError("ACK has no body")
+    return EventFrame(kind, qos, transmission_id, session_id, body)
+
+
+def publication_packet(kind, transmission_id, session_id, qos, message_id, topic, payload):
+    """PUBLISH or DELIVER: header + message_id, topic length, payload length, topic, payload."""
+    if kind not in (Kind.PUBLISH, Kind.DELIVER):
+        raise ProtocolError("not a publication")
+    topic_bytes = topic.encode("utf-8")
+    if len(topic_bytes) > MAX_TEXT:
+        raise ProtocolError("topic too long")
+    body = (uint(message_id, 4) + uint(len(topic_bytes), 1) + uint(len(payload), 2)
+            + topic_bytes + payload)
+    return encode_event(kind, transmission_id, session_id, body, qos)
+
+
+def ack_packet(transmission_id, session_id):
+    return encode_event(Kind.ACK, transmission_id, session_id)
+
+
+@dataclass(frozen=True)
+class Publication:
+    session_id: int
+    qos: int
+    message_id: int
+    topic: str
+    payload: bytes
+
+
+def parse_publication(frame):
+    if frame.kind not in (Kind.PUBLISH, Kind.DELIVER):
+        raise ProtocolError("not a publication")
+    reader = Reader(frame.body)
+    message_id, topic_size, payload_size = reader.number(4), reader.number(1), reader.number(2)
+    topic = _decode_text(reader.take(topic_size))
+    payload = reader.take(payload_size)
+    reader.finish()        # the datagram must have exactly the announced sizes
+    validate_topic(topic)
+    return Publication(frame.session_id, frame.qos, message_id, topic, payload)
+
+
 # --- Topics ------------------------------------------------------------------
 
 def validate_topic(topic, is_filter=False):
@@ -235,38 +328,3 @@ def validate_topic(topic, is_filter=False):
 
 def matches(topic, topic_filter):
     return topic.startswith(topic_filter[:-1]) if topic_filter.endswith("/*") else topic == topic_filter
-
-
-# --- EventCast bodies --------------------------------------------------------
-
-@dataclass(frozen=True)
-class Publication:
-    session_id: int
-    qos: int
-    message_id: int
-    topic: str
-    payload: bytes
-
-
-def publication_body(session_id, message_id, topic, payload):
-    """Body of PUBLISH and DELIVER; the payload is whatever follows the topic."""
-    return uint(session_id, 4) + uint(message_id, 4) + text(topic) + payload
-
-
-def parse_publication(frame):
-    reader = Reader(frame.body)
-    session_id, message_id, topic = reader.number(4), reader.number(4), reader.text()
-    payload = reader.rest()
-    validate_topic(topic)
-    return Publication(session_id, frame.qos, message_id, topic, payload)
-
-
-def ack_body(session_id):
-    return uint(session_id, 4)
-
-
-def parse_ack(body):
-    reader = Reader(body)
-    session_id = reader.number(4)
-    reader.finish()
-    return session_id
