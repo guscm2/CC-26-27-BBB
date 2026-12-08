@@ -34,10 +34,12 @@ def seconds(value, key):
     return result
 
 
-def load_broker_config(path):
-    _absolute_config(path)
-    required = {"bind", "control_port", "data_port", "duration", "evict_after"}
-    values, peers = {}, []
+def _read_config(path, required, repeated):
+    """Read `key = value` lines: required keys exactly once, repeated keys as lists."""
+    if not Path(path).is_absolute():
+        raise ValueError("config must be an absolute path")
+    values = {}
+    lists = {key: [] for key in repeated}
     with open(path, encoding="utf-8") as source:
         for number, raw in enumerate(source, 1):
             line = raw.split("#", 1)[0].strip()
@@ -46,25 +48,40 @@ def load_broker_config(path):
             if "=" not in line:
                 raise ValueError(f"line {number}: expected key = value")
             key, value = (part.strip() for part in line.split("=", 1))
-            if not value or len(value.split()) != 1:
-                raise ValueError(f"line {number}: expected one value")
-            if key == "peer":
-                address, port = value.rsplit(":", 1)
-                peers.append((str(ipaddress.IPv4Address(address)), port_number(port)))
-            elif key not in required or key in values:
-                raise ValueError(f"line {number}: unknown or repeated key {key}")
-            else:
+            if not value:
+                raise ValueError(f"line {number}: empty value")
+            if key in lists:
+                lists[key].append(value)
+            elif key in required and key not in values:
+                if len(value.split()) != 1:
+                    raise ValueError(f"line {number}: expected one value for {key}")
                 values[key] = value
+            else:
+                raise ValueError(f"line {number}: unknown or repeated key {key}")
     missing = required - values.keys()
     if missing:
         raise ValueError("missing keys: " + ", ".join(sorted(missing)))
+    return values, lists
+
+
+def _endpoint(value):
+    """An IPv4 `address:port` (no name resolution)."""
+    if len(value.split()) != 1 or ":" not in value:
+        raise ValueError("expected address:port, got " + value)
+    address, port = value.rsplit(":", 1)
+    return str(ipaddress.IPv4Address(address)), port_number(port)
+
+
+def load_broker_config(path):
+    values, lists = _read_config(
+        path, {"bind", "control_port", "data_port", "duration", "evict_after"}, {"peer"})
     return BrokerConfig(
         bind=str(ipaddress.IPv4Address(values["bind"])),
         control_port=port_number(values["control_port"]),
         data_port=port_number(values["data_port"]),
         duration=seconds(values["duration"], "duration"),
         evict_after=seconds(values["evict_after"], "evict_after"),
-        peers=tuple(peers),
+        peers=tuple(_endpoint(value) for value in lists["peer"]),
     )
 
 
@@ -109,40 +126,11 @@ class SubscriberConfig:
 
 
 def _client_values(path, required, repeated):
-    _absolute_config(path)
-    values = {}
-    lists = {key: [] for key in repeated}
-    with open(path, encoding="utf-8") as source:
-        for number, raw in enumerate(source, 1):
-            line = raw.split("#", 1)[0].strip()
-            if not line:
-                continue
-            if "=" not in line:
-                raise ValueError(f"line {number}: expected key = value")
-            key, value = (part.strip() for part in line.split("=", 1))
-            if not value:
-                raise ValueError(f"line {number}: empty value")
-            if key in lists:
-                lists[key].append(value)
-            elif key in required and key not in values:
-                if len(value.split()) != 1:
-                    raise ValueError(f"line {number}: expected one value for {key}")
-                values[key] = value
-            else:
-                raise ValueError(f"line {number}: unknown or repeated key {key}")
-    missing = required - values.keys()
-    if missing:
-        raise ValueError("missing keys: " + ", ".join(sorted(missing)))
-    address, port = values["broker_control"].rsplit(":", 1)
-    values["broker_control"] = (str(ipaddress.IPv4Address(address)), port_number(port))
+    values, lists = _read_config(path, required, repeated)
+    values["broker_control"] = _endpoint(values["broker_control"])
     if not Path(values["log"]).is_absolute():
         raise ValueError("log must be an absolute path")
     return values, lists
-
-
-def _absolute_config(path):
-    if not Path(path).is_absolute():
-        raise ValueError("config must be an absolute path")
 
 
 def _options(value):

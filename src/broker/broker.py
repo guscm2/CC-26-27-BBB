@@ -10,13 +10,11 @@ import time
 
 from config import BrokerConfig
 from protocol import (
-    Kind, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL, ProtocolError, ack_packet,
-    decode_datagram, encode_control, error_body, matches, parse_filter, parse_hello,
-    parse_publication, pop_control_frame, publication_packet, welcome_body,
+    IO_BATCH, Kind, MAX_CONTROL_BUFFER, Role, MAX_DATAGRAM, MAX_ID, RETRY_INTERVAL,
+    ProtocolError, ack_packet, decode_datagram, encode_control, error_body, matches,
+    parse_filter, parse_hello, parse_publication, pop_control_frame, publication_packet,
+    welcome_body,
 )
-
-MAX_CONTROL_BUFFER = 1024 * 1024
-IO_BATCH = 64
 
 
 @dataclass
@@ -233,9 +231,7 @@ class Broker:
         for _ in range(IO_BATCH):
             try:
                 data, address = self.udp.recvfrom(MAX_DATAGRAM + 1)
-            except BlockingIOError:
-                break
-            except OSError:
+            except OSError:          # includes BlockingIOError: nothing more to read
                 break
             try:
                 frame = decode_datagram(data)

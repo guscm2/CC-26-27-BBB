@@ -33,6 +33,8 @@ MAX_CONTROL_BODY = 0xFFFF                # fits in the 2-byte length field
 MAX_ID = (1 << 32) - 1                   # every ID is 4 bytes; counters never wrap
 MAX_TEXT = 255                           # a text length is 1 byte
 RETRY_INTERVAL = 0.25                    # UDP retransmission timer (seconds)
+IO_BATCH = 64                            # max messages handled per socket event
+MAX_CONTROL_BUFFER = 1024 * 1024         # max queued SubControl bytes per connection
 
 
 class ProtocolError(ValueError):
@@ -294,7 +296,7 @@ def ack_packet(transmission_id, session_id):
 
 @dataclass(frozen=True)
 class Publication:
-    session_id: int
+    """A PUBLISH/DELIVER as seen by the application (the session is in the frame header)."""
     qos: int
     message_id: int
     topic: str
@@ -310,7 +312,7 @@ def parse_publication(frame):
     payload = reader.take(payload_size)
     reader.finish()        # the datagram must have exactly the announced sizes
     validate_topic(topic)
-    return Publication(frame.session_id, frame.qos, message_id, topic, payload)
+    return Publication(frame.qos, message_id, topic, payload)
 
 
 # --- Topics ------------------------------------------------------------------

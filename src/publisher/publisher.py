@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 import heapq
 
-from client import NetworkClient, IO_BATCH
+from client import NetworkClient
 from protocol import (
-    Kind, Role, MAX_ID, RETRY_INTERVAL, ProtocolError, publication_packet,
+    IO_BATCH, Kind, Role, MAX_ID, RETRY_INTERVAL, ProtocolError, publication_packet,
 )
 
 

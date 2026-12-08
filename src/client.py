@@ -6,15 +6,14 @@ import socket
 import time
 
 from protocol import (
-    Kind, MAX_DATAGRAM, MAX_ID, ProtocolError, decode_datagram,
-    encode_control, hello_body, parse_error, parse_welcome, pop_control_frame,
+    IO_BATCH, Kind, MAX_CONTROL_BUFFER, MAX_DATAGRAM, MAX_ID, ProtocolError,
+    decode_datagram, encode_control, hello_body, parse_error, parse_welcome,
+    pop_control_frame,
 )
 
 CONNECT_TIMEOUT = 10.0
 CONTROL_TIMEOUT = 10.0
 CONNECT_RETRY = 0.1
-IO_BATCH = 64
-MAX_CONTROL_BUFFER = 1024 * 1024
 
 
 class NetworkClient:

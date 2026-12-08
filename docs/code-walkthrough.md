@@ -153,8 +153,11 @@ def decode_datagram(data):
 ```
 
 No PUBLISH e no DELIVER, `parse_publication` lê o cabeçalho variável — `message_id`
-(4), tamanho do tópico (1), tamanho do payload (2) — e depois o tópico e o payload.
-O datagrama tem de ter exatamente os bytes anunciados: a menos ou a mais, é erro.
+(4), tamanho do tópico (1), tamanho do payload (2) e o tópico — e depois o payload.
+O tópico é controlo (o broker encaminha por ele), por isso faz parte do cabeçalho
+variável. O datagrama tem de ter exatamente os bytes anunciados: a menos ou a mais,
+é erro. A sessão não é repetida no objeto `Publication`: está no cabeçalho fixo
+(`frame.session_id`).
 
 ```python
 reader = Reader(frame.body)

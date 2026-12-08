@@ -32,8 +32,8 @@ Mensagem **EventCast** (PUBLISH, DELIVER, ACK):
 ```text
 ┌───────────────────────┬────────────────────────────────────┬─────────┐
 │ cabeçalho EventCast   │ cabeçalho variável                 │ payload │
-│ fixo (9 B)            │ (PUBLISH/DELIVER: message_id e     │ (opaco) │
-│                       │ tamanhos; depois o tópico)         │         │
+│ fixo (9 B)            │ (PUBLISH/DELIVER: message_id,      │ (opaco) │
+│                       │ tamanhos e tópico)                 │         │
 └───────────────────────┴────────────────────────────────────┴─────────┘
        o ACK é só o cabeçalho fixo (9 B): não tem nada a seguir
 ```
@@ -182,11 +182,15 @@ Roles: publisher = 1, subscriber = 2, broker = 3 (reservado para a Fase 4).
 
 Cabeçalho EventCast (9 B) seguido de:
 
-| Mensagem | Cabeçalho variável | Depois |
+| Mensagem | Cabeçalho variável | Payload |
 | --- | --- | --- |
-| PUBLISH | message_id (4) · tamanho do tópico (1) · tamanho do payload (2) | tópico (UTF-8) · payload |
+| PUBLISH | message_id (4) · tamanho do tópico (1) · tamanho do payload (2) · tópico (UTF-8) | `reading=N` |
 | DELIVER | igual ao PUBLISH | igual |
-| ACK | — | — (só o cabeçalho fixo) |
+| ACK | — (só o cabeçalho fixo) | — |
+
+O tópico faz parte do cabeçalho variável porque é controlo: o broker lê-o para
+decidir a quem entrega. Vem depois dos dois tamanhos, sem prefixo próprio, porque o
+seu tamanho já está no campo tamanho do tópico.
 
 | Campo (PUBLISH/DELIVER) | Tamanho | Significado |
 | --- | --- | --- |
@@ -287,13 +291,13 @@ Um por cada linha `subscribe` e por cada `at … subscribe=`.
 00 00 00 01         transmission_id = 1                       │ cabeçalho EventCast (9 B)
 00 00 00 11         session_id do publisher                   ┘
 00 00 00 01         message_id = 1                            ┐
-17                  tamanho do tópico = 23 bytes              │ cabeçalho variável (7 B)
-00 09               tamanho do payload = 9 bytes              ┘
-6e 6f … 79          tópico = "north/station7/humidity" (23 bytes)
+17                  tamanho do tópico = 23 bytes              │ cabeçalho variável
+00 09               tamanho do payload = 9 bytes              │ (7 B + tópico = 30 B)
+6e 6f … 79          tópico = "north/station7/humidity" (23 B) ┘
 72 65 61 64 69 6e 67 3d 31   PAYLOAD = "reading=1"
 ```
 
-Total: 9 + 7 + 23 + 9 = 48 bytes, dos quais 9 são payload.
+Total: 9 (cabeçalho fixo) + 30 (cabeçalho variável) + 9 (payload) = 48 bytes.
 
 ### (8) ACK — broker → publisher, UDP, 9 bytes
 

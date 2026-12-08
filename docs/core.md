@@ -8,7 +8,7 @@ na versão de CORE instalada na VM.
 
 Criar 4 nós router (r1–r4), 5 switches (sw1–sw5), 3 PC publishers,
 6 PC subscribers e 3 PC brokers. Usar os serviços por omissão dos routers,
-incluindo OSPF. Nas Fases 1/2 só broker1 executa a aplicação; manter toda a topologia.
+incluindo OSPF. Nas Fases 1 a 3 só broker1 executa a aplicação; manter toda a topologia.
 
 | Switch / ligação | Nós e endereços /24 |
 | --- | --- |
@@ -169,3 +169,74 @@ Guardar sessão CORE, versão da VM/Python/CORE, configurações exatas, condiç
 perda, comandos, horários de STOP/CONT, ambos os logs e capturas baseline/perda/
 suspensão curta/longa. Capturar também L1 permite ver perdas por comparação com
 a captura no broker. A captura no broker, sozinha, não localiza todos os descartes.
+
+## 6. Fase 3 — vários publishers, subscribers e G2
+
+As configurações estão em `configs/core/fase3/`; o broker continua a usar
+`configs/core/broker1.conf` (`duration = 70`, `evict_after = 5`). Os publishers
+começam 5 s depois da sessão e publicam durante cerca de 20 s.
+
+| Nó | IP | Configuração | O que faz |
+| --- | --- | --- | --- |
+| pub1 | 10.0.1.10 | `publisher1.conf` | `north/station7/temperature`, G1, 400 a 20/s |
+| pub2 | 10.0.1.11 | `publisher2.conf` | `north/station7/humidity`, G2, 400 a 20/s |
+| pub3 | 10.0.1.12 | `publisher3.conf` | `south/station1/particles`, G2, 200 a 10/s |
+| sub1 | 10.0.2.31 | `subscriber1.conf` | `north/*` G2 |
+| sub2 | 10.0.2.32 | `subscriber2.conf` | `north/*` G2 **e** `north/station7/*` G1 (filtros sobrepostos) |
+| sub3 | 10.0.2.33 | `subscriber3.conf` | `north/station7/temperature` G2 (num fluxo G1) |
+| sub4 | 10.0.2.34 | `subscriber4.conf` | `south/*` G1 (num fluxo G2) |
+| sub5 | 10.0.2.35 | `subscriber5.conf` | `east/*` G2 (nada); `at = 12` subscreve `south/*`, `at = 18` cancela |
+| sub6 | 10.0.2.36 | `subscriber6.conf` | humidade e partículas, G2 (usar nos ensaios SIGSTOP) |
+
+Ordem: captura no broker1, broker1, os seis subscribers e depois os três publishers,
+sem demoras longas (o `start_after` de 5 s dá tempo para todos subscreverem). Cada
+processo corre no seu nó, por exemplo:
+
+```sh
+"$PROJECT/run.sh" subscriber --id sub2 --config "$PROJECT/configs/core/fase3/subscriber2.conf"
+"$PROJECT/run.sh" publisher  --id pub3 --config "$PROJECT/configs/core/fase3/publisher3.conf"
+```
+
+### Resultado esperado
+
+| Subscriber | Publicações únicas | Garantia efetiva | Duplicados no log |
+| --- | --- | --- | --- |
+| sub1 | 800 (400 temperatura + 400 humidade) | temperatura G1, humidade G2 | só de temperatura |
+| sub2 | 800, **uma linha por chegada** apesar dos dois filtros | igual a sub1 | só de temperatura |
+| sub3 | 400 (temperatura) | G1 (o fluxo é G1) | permitidos |
+| sub4 | 200 (partículas) | G1 (a subscrição é G1) | permitidos |
+| sub5 | só partículas publicadas entre ~12 e ~18 s do seu arranque (≈ 60); nada antes nem depois | G2 | nenhum |
+| sub6 | 600 (400 humidade + 200 partículas) | G2 | **nenhum** |
+
+Comparar cada subscriber só com os tópicos que pediu (copiar os logs para uma
+diretoria comum antes):
+
+```sh
+cat /tmp/tp2-publisher*.log | awk '{print $3, $4}' | sort -u > /tmp/pub.ids
+awk '{print $3, $4}' /tmp/tp2-subscriber1.log | sort -u > /tmp/s1.ids
+grep '^north/' /tmp/pub.ids | comm -3 - /tmp/s1.ids          # vazio = exatamente o que pediu
+awk '{print $3, $4}' /tmp/tp2-subscriber6.log | sort | uniq -d | wc -l   # G2: tem de dar 0
+```
+
+Padrões para os outros: sub2 `^north/`; sub3 `^north/station7/temperature `;
+sub4 `^south/`; sub6 `^(north/station7/humidity|south/station1/particles) `
+(com `grep -E`).
+
+### Ensaios e capturas
+
+1. **Baseline** sem perdas e **10 % de perda na L1** (secção 3): os resultados da
+   tabela mantêm-se; com perda aparecem duplicados só onde a garantia efetiva é G1.
+2. **SIGSTOP de 3 s no sub6** durante as publicações: recupera tudo sem duplicados;
+   os outros subscribers não abrandam.
+3. **SIGSTOP de 8 s no sub6**: é expulso ao fim de 5 s sem ACKs; os outros recebem tudo.
+
+Na captura do broker1 mostrar: um só DELIVER por publicação para 10.0.2.32 (sub2,
+filtros sobrepostos); nenhum datagrama para 10.0.2.35 (sub5) fora da janela 12–18 s;
+DELIVERs para os outros subscribers a continuar enquanto o sub6 está parado; e, no
+sub6, o mesmo `message_id` a chegar com `transmission_id` diferente de um DELIVER
+para outro subscriber.
+
+Este cenário foi corrido em localhost com estas mesmas configurações (só os
+endereços e os caminhos dos logs trocados), com 10 % de perda em todos os processos
+e SIGSTOP de 3 s no sub6: todos os subscribers receberam exatamente o esperado e
+não houve duplicados em G2. Não substitui o ensaio no CORE.
