@@ -1,15 +1,23 @@
-# Preparação e demonstração CORE
+# Ensaios no CORE, fase a fase
 
-Procedimento para construir a topologia do enunciado (§5.1) no CORE da VM, correr
-os ensaios e guardar logs e capturas para o relatório. Construir e guardar a sessão
-na versão de CORE instalada na VM.
+Guia para construir a topologia do enunciado (§5.1) no CORE da VM, correr os
+ensaios das quatro fases e guardar os registos e as capturas para o relatório.
 
-## 1. Construir a topologia oficial
+| Fase | Configurações | Nós que correm a aplicação | Ensaios (secção) |
+| --- | --- | --- | --- |
+| 1 | `configs/core/fase1/` | broker1, pub1, sub1 | uma publicação G1 e uma G2, de ponta a ponta (§5) |
+| 2 | `configs/core/fase2/` | broker1, pub1, sub1 | G1 com perdas, SIGSTOP curto e longo, subscriber parado sem dados (§6) |
+| 3 | `configs/core/fase3/` | broker1, pub1–3, sub1–6 | G2, fan-out, seletividade, filtros sobrepostos, `at`, SIGSTOP (§7) |
+| 4 | `configs/core/fase4/` | broker1–3, pub1–3, sub1–4 | três brokers, subscrição tardia, perdas, falha do broker do meio, custo por ligação (§8) |
+
+Em todas as fases o ficheiro de configuração tem o nome do `--id` do processo
+(`pub1.conf` → `--id pub1`), e cada log é `/tmp/tp2-f<fase>-<id>.log`.
+
+## 1. Construir a topologia
 
 Criar 4 nós router (r1–r4), 5 switches (sw1–sw5), 3 PC publishers,
 6 PC subscribers e 3 PC brokers. Usar os serviços por omissão dos routers,
-incluindo OSPF. Nas Fases 1 a 3 só broker1 executa a aplicação; na Fase 4 correm os
-três brokers. Manter sempre toda a topologia.
+incluindo OSPF. Manter sempre a topologia inteira, mesmo nas fases com um broker.
 
 | Switch / ligação | Nós e endereços /24 |
 | --- | --- |
@@ -23,370 +31,348 @@ três brokers. Manter sempre toda a topologia.
 | L3: r3 ↔ r4 | r3=10.0.13.1; r4=10.0.13.2 |
 | L4: r4 ↔ r1 | r4=10.0.14.1; r1=10.0.14.2 |
 
-Confirmar gateways dos PC na respetiva interface .1 do router; não substituir
-o OSPF por rotas estáticas entre routers. Esperar convergência e guardar a sessão.
-Verificar nas consolas CORE (o caminho entre clientes e broker1 deve usar L1):
+Confirmar os gateways dos PC (a interface .1 do router da sua LAN); não substituir
+o OSPF por rotas estáticas. Guardar a sessão. Depois de a arrancar, esperar que o
+OSPF convirja e confirmar nas consolas:
 
 ```sh
-# pub1 e sub1
-ip -br address
-ip route
-ping -c 3 10.0.3.20
-traceroute 10.0.3.20
-# broker1
-ping -c 3 10.0.1.10
-ping -c 3 10.0.2.31
+# em pub1 e em sub1
+ping -c 3 10.0.3.20 && ping -c 3 10.0.4.20 && ping -c 3 10.0.5.20
+traceroute 10.0.3.20          # deve passar por L1
+# em broker1
+ping -c 3 10.0.4.20 && ping -c 3 10.0.5.20
 ```
 
-## 2. Preparar execução e captura
+## 2. Preparar (uma vez por sessão)
 
-Confirmar `python3 --version` (3.10+) e acesso à mesma cópia do projeto nos nós.
-Definir em cada terminal `PROJECT` com o caminho absoluto real do projeto.
-Não executar todos os papéis no terminal da VM: cada um corre no seu nó CORE.
-Os exemplos usam logs em /tmp, diretoria existente; preservar os logs entre ensaios.
+1. Copiar o projeto para a VM e, em **cada** consola de nó que for usar, definir o
+   caminho absoluto:
 
-Iniciar a captura **antes** das aplicações, numa consola adicional do broker1:
+   ```sh
+   PROJECT=/caminho/absoluto/do/projeto
+   ```
+
+2. Confirmar que corre: `chmod +x "$PROJECT/run.sh"` e `python3 --version`
+   (3.8 ou mais recente; só usa a biblioteca padrão).
+3. Confirmar que `/tmp` é partilhado entre nós (no CORE normalmente é):
+   `touch /tmp/tp2-teste` num nó e `ls /tmp/tp2-teste` noutro. Se não for, no fim
+   de cada ensaio copiar os logs de cada nó para uma diretoria comum e usar
+   `TP2_LOGS=/essa/diretoria` nas funções abaixo.
+4. Antes de **cada** ensaio, apagar os logs dessa fase (os processos reescrevem os
+   seus, mas um log antigo de outro processo baralha a verificação):
+
+   ```sh
+   rm -f /tmp/tp2-f3-*.log       # trocar 3 pela fase
+   ```
+
+5. Na consola onde vai verificar resultados, colar estas duas funções:
+
+   ```sh
+   verifica() {   # uso: verifica <fase> <subscriber> '<regex dos tópicos que ele pediu>'
+     d=${TP2_LOGS:-/tmp}; log="$d/tp2-f$1-$2.log"
+     cat "$d"/tp2-f"$1"-pub*.log | awk '{print $3, $4}' | grep -E "$3" | LC_ALL=C sort -u > "$d/tp2-esperado.txt"
+     awk '{print $3, $4}' "$log" | LC_ALL=C sort -u > "$d/tp2-recebido.txt"
+     total=$(wc -l < "$log"); unicas=$(wc -l < "$d/tp2-recebido.txt")
+     echo "$2: pedidas $(wc -l < "$d/tp2-esperado.txt") | recebidas $unicas" \
+          "| em falta $(LC_ALL=C comm -23 "$d/tp2-esperado.txt" "$d/tp2-recebido.txt" | wc -l)" \
+          "| não pedidas $(LC_ALL=C comm -13 "$d/tp2-esperado.txt" "$d/tp2-recebido.txt" | wc -l)" \
+          "| linhas repetidas $((total - unicas))"
+   }
+   custo() {      # uso: custo <captura.pcap> <IP origem> <IP destino>
+     n() { tcpdump -nn -r "$1" "$2" 2>/dev/null | wc -l; }
+     echo "$2 → $3:" \
+          "PUBLISH $(n "$1" "src host $2 and dst host $3 and udp and udp[8] & 0xf0 = 0x80")" \
+          "| ACK $(n "$1" "src host $2 and dst host $3 and udp and udp[8] & 0xf0 = 0xa0")" \
+          "| TCP $(n "$1" "src host $2 and dst host $3 and tcp")"
+   }
+   ```
+
+   `verifica` compara o log de um subscriber com os logs de todos os publishers da
+   fase, só nos tópicos que ele pediu (o regex): **em falta** e **não pedidas**
+   têm de ser 0 (exceto nos casos indicados); **linhas repetidas** são os
+   duplicados no log (permitidos em G1, sempre 0 em G2). Depois de a correr, a
+   lista das publicações em falta obtém-se com
+   `LC_ALL=C comm -23 /tmp/tp2-esperado.txt /tmp/tp2-recebido.txt`.
+   Para ver de que tópicos são as linhas repetidas:
+
+   ```sh
+   awk '{print $3, $4}' /tmp/tp2-f3-sub1.log | sort | uniq -d | awk '{print $1}' | sort | uniq -c
+   ```
+
+   `custo` conta, numa captura, os PUBLISH, os ACK e os pacotes TCP de um IP para
+   outro, lendo o tipo no 1.º byte do datagrama (`udp[8]`, logo a seguir aos 8
+   bytes do cabeçalho UDP).
+
+## 3. Como correr um ensaio
+
+Cada processo corre na consola do **seu** nó, sempre com este padrão:
 
 ```sh
-tcpdump -i any -nn -s 0 -U -w /tmp/tp2-baseline.pcap 'tcp port 7310 or udp port 7311'
+"$PROJECT/run.sh" <broker|publisher|subscriber> --id <id> --config "$PROJECT/configs/core/fase<N>/<id>.conf"
+# exemplos
+"$PROJECT/run.sh" broker     --id broker1 --config "$PROJECT/configs/core/fase3/broker1.conf"
+"$PROJECT/run.sh" subscriber --id sub2    --config "$PROJECT/configs/core/fase3/sub2.conf"
+"$PROJECT/run.sh" publisher  --id pub3    --config "$PROJECT/configs/core/fase3/pub3.conf"
 ```
 
-Em três consolas, broker1, sub1, pub1, por esta ordem e sem demoras longas:
+**Ordem:** (1) capturas, (2) brokers, (3) subscribers, (4) publishers, tudo em
+**menos de ~10 s**. Os publishers esperam 5 s depois da sessão (`start_after`) e
+publicam durante 30 s, e as ações `at` (18 s e 26 s, contadas do arranque de cada
+subscriber) caem dentro desse período mesmo com essa folga. Todos os processos
+terminam sozinhos (`duration`, ou `drain` nos publishers) e não escrevem nada no
+terminal: não usar Ctrl+C. Esperar que todos terminem antes de verificar.
+
+**Suspender um processo (SIGSTOP)**, como o banco de testes faz, ao grupo de
+processos inteiro. Na consola do nó, em bash:
 
 ```sh
-# broker1
-"$PROJECT/run.sh" broker --id broker1 --config "$PROJECT/configs/core/broker1.conf"
-# sub1
-"$PROJECT/run.sh" subscriber --id sub1 --config "$PROJECT/configs/core/subscriber1.conf"
-# pub1
-"$PROJECT/run.sh" publisher --id pub1 --config "$PROJECT/configs/core/publisher1.conf"
+set -m                                    # cada comando em segundo plano fica no seu grupo
+"$PROJECT/run.sh" subscriber --id sub6 --config "$PROJECT/configs/core/fase3/sub6.conf" &
+pid=$!
+# ... quando já houver entregas (tail -n 2 /tmp/tp2-f3-sub6.log):
+date +%s%3N; kill -STOP -- "-$pid"; sleep 3; kill -CONT -- "-$pid"; date +%s%3N
+wait "$pid"
 ```
 
-O publisher espera 5 s depois da sessão, publica 800 mensagens a 20/s, e dispõe de
-10 s de drain. Subscriber e broker terminam aos 65 e 70 s. Não há stdout normal.
-Para mostrar só uma publicação, copiar publisher1.conf para um caminho absoluto
-em /tmp e mudar `count=800` para `count=1`; não alterar as chaves obrigatórias.
-Para testar outras portas, mudar as duas no broker e só `broker_control` nos clientes.
+Os `date` escrevem as horas da paragem e do regresso em milissegundos Unix, o
+mesmo relógio da 1.ª coluna dos logs, para comparar com eles e com a captura.
 
-Durante a execução, `tail -n 3 /tmp/tp2-sub1.log` demonstra flush imediato. Comparar
-as duas cópias dos logs depois de todos terminarem; se /tmp for privado por nó,
-copiar para uma diretoria comum da VM antes de comparar:
+**Perdas.** No CORE, abrir a configuração da ligação indicada (duplo clique na
+ligação) e pôr 10 % de perda nas duas direções; confirmar com `ping -c 20` que há
+perdas. Alternativa, se a VM permitir `tc`: nas consolas dos dois routers da
+ligação, identificar a interface com `ip -br address` e aplicar nas **duas**
+pontas:
 
 ```sh
-# pares "tópico message_id" de cada log, sem repetições
-awk '{print $3, $4}' /tmp/tp2-pub1.log | sort -u > /tmp/pub.ids
-awk '{print $3, $4}' /tmp/tp2-sub1.log | sort -u > /tmp/sub.ids
-wc -l < /tmp/pub.ids                 # publicações
-comm -3 /tmp/pub.ids /tmp/sub.ids    # vazio = nenhuma em falta nem inesperada
-# linhas repetidas no log do subscriber (permitidas em G1, têm de ser 0 em G2)
-awk '{print $3, $4}' /tmp/tp2-sub1.log | sort | uniq -d | wc -l
+tc qdisc replace dev <interface> root netem loss 10%
+tc qdisc del dev <interface> root         # no fim, para repor
 ```
 
-Neste cenário sub1 subscreve o único tópico do publisher. Resultado esperado:
-800 publicações, nenhuma em falta ou inesperada. Em G1 é permitido haver mais de
-800 linhas de entrega; não deduplicar o log original.
+Não combinar as duas formas. No fim, repor a ligação (ou reabrir a sessão CORE
+guardada) e voltar a confirmar a conectividade.
 
-## 3. Perdas e retransmissões
+## 4. Capturas
 
-Reiniciar as aplicações para cada ensaio. Na configuração de L1 do CORE aplicar
-10% de perda nas duas direções; verificar que a definição foi aplicada. Não
-introduzir perdas em todas as interfaces nem alterar a topologia. Esperar novamente
-pela conectividade. Repetir carga e captura, com nome `tp2-loss.pcap`.
-
-Alternativa nas consolas r1 e r2, apenas se a VM permitir `tc`: identificar com
-`ip -br address` a interface ligada a 10.0.11.0/24, guardar `tc qdisc show dev ...`
-e aplicar em **ambas** as pontas da L1 (substituir o nome real):
+Arrancar a captura **antes** das aplicações, numa consola extra do nó indicado em
+cada fase, e pará-la com Ctrl+C depois de todos os processos terminarem:
 
 ```sh
-L1_IF=nome_real_da_interface
-tc qdisc show dev "$L1_IF"
-tc qdisc replace dev "$L1_IF" root netem loss 10%
+tcpdump -i any -nn -s 0 -U -w /tmp/tp2-f3-base.pcap 'tcp port 7310 or udp port 7311'
 ```
 
-Não combinar esta alternativa com perdas configuradas na GUI. Depois do ensaio,
-restaurar a configuração anterior da ligação; reiniciar a sessão CORE guardada é
-uma forma de restaurar integralmente as definições. Voltar a testar conectividade.
+Abrir no Wireshark. O 1.º byte de cada mensagem diz o tipo e a garantia
+(ver [protocol.md](protocol.md)):
 
-Esperado: conjunto de publicações entregue por completo enquanto há tempo de
-execução, retransmissões com mesmos IDs e possíveis duplicados. A perda aleatória
-pode não perder especificamente um ACK numa execução curta: repetir o ensaio ou
-aumentar a carga se for preciso mostrar esse caso na captura.
-
-## 4. SIGSTOP/SIGCONT e evict_after=5
-
-Fazer ensaios separados, inicialmente sem perda aleatória. Em bash interativo no
-sub1, ativar job control para isolar o grupo que o avaliador suspenderá:
-
-```sh
-set -m
-"$PROJECT/run.sh" subscriber --id sub1 --config "$PROJECT/configs/core/subscriber1.conf" &
-sub_pid=$!
-ps -o pid,pgid,stat,args -p "$sub_pid"
-```
-
-Confirmar PGID igual a `sub_pid`. O run.sh usa exec e não cria sessões/grupos novos.
-Arrancar o publisher noutra consola e esperar que apareçam entregas. Na consola sub1:
-
-```sh
-# Ensaio curto, durante as publicações
-kill -STOP -- "-$sub_pid"
-sleep 2
-kill -CONT -- "-$sub_pid"
-wait "$sub_pid"
-```
-
-Esperado: mantém TCP, recupera todos os IDs em falta, pode registar duplicados e
-continua a receber. Comparar logs no fim. Noutro ensaio, substituir `sleep 2` por
-`sleep 8`. Havendo pendentes, o broker deve fechar TCP cerca de 5 s após deixar de
-receber ACKs, parar os DELIVER e descartar a fila. Ao retomar, o subscriber termina.
-Confirmar na captura que nenhuma publicação gerada após o fecho foi entregue;
-não exigir igualdade com as 800 publicações nesse ensaio de expulsão.
-
-Testar também subscriber sem publicações durante mais de 5 s: não deve ser expulso.
-Depois arrancar o publisher e verificar que começa a receber. Enviar SIGTERM numa
-execução separada confirma fecho rápido; as execuções normais devem terminar por si.
-
-## 5. O que mostrar na captura e guardar
-
-Parar tcpdump com Ctrl+C para fechar o ficheiro e abrir no Wireshark. Filtros de
-visualização: `tcp.port == 7310`, `udp.port == 7311` ou `tcp.flags.fin == 1`.
-Não há dissector personalizado: usar Follow TCP Stream e os bytes descritos em
-`docs/protocol.md`; uma mensagem TCP pode atravessar vários segmentos.
-
-- HELLO (tipo 1), WELCOME (2) completo antes do primeiro UDP do cliente;
-  porta 7311 (`1c 8f`) nos dois bytes após os quatro bytes de sessão do WELCOME.
-- SUBSCRIBE (3) e OK (5); PUBLISH (8), DELIVER (9), ACK (10).
-- Dois cabeçalhos. TCP (SubControl, 7 B): byte 0 = tipo e qos, bytes 1–2 =
-  comprimento do corpo, bytes 3–6 = transmission_id. UDP (EventCast, 9 B): byte 0 =
-  tipo e qos (`88` PUBLISH G2, `84` PUBLISH G1, `98`/`94` DELIVER, `a0` ACK),
-  bytes 1–4 = transmission_id, bytes 5–8 = session_id. Um ACK tem só 9 bytes.
-  Ver os exemplos byte a byte em [protocol.md](protocol.md).
-- Session ID muda no salto do broker; tópico/message_id permanecem iguais.
-- Repetições a aproximadamente 250 ms, ACK associado ao txid correto,
-  várias publicações antes de terminar a confirmação de todas.
-- FIN do broker no ensaio de expulsão; nenhum DELIVER posterior para a sessão.
-
-Guardar sessão CORE, versão da VM/Python/CORE, configurações exatas, condições de
-perda, comandos, horários de STOP/CONT, ambos os logs e capturas baseline/perda/
-suspensão curta/longa. Capturar também L1 permite ver perdas por comparação com
-a captura no broker. A captura no broker, sozinha, não localiza todos os descartes.
-
-## 6. Fase 3 — vários publishers, subscribers e G2
-
-As configurações estão em `configs/core/fase3/`; o broker continua a usar
-`configs/core/broker1.conf` (`duration = 70`, `evict_after = 5`). Os publishers
-começam 5 s depois da sessão e publicam durante cerca de 20 s.
-
-| Nó | IP | Configuração | O que faz |
-| --- | --- | --- | --- |
-| pub1 | 10.0.1.10 | `publisher1.conf` | `north/station7/temperature`, G1, 400 a 20/s |
-| pub2 | 10.0.1.11 | `publisher2.conf` | `north/station7/humidity`, G2, 400 a 20/s |
-| pub3 | 10.0.1.12 | `publisher3.conf` | `south/station1/particles`, G2, 200 a 10/s |
-| sub1 | 10.0.2.31 | `subscriber1.conf` | `north/*` G2 |
-| sub2 | 10.0.2.32 | `subscriber2.conf` | `north/*` G2 **e** `north/station7/*` G1 (filtros sobrepostos) |
-| sub3 | 10.0.2.33 | `subscriber3.conf` | `north/station7/temperature` G2 (num fluxo G1) |
-| sub4 | 10.0.2.34 | `subscriber4.conf` | `south/*` G1 (num fluxo G2) |
-| sub5 | 10.0.2.35 | `subscriber5.conf` | `east/*` G2 (nada); `at = 12` subscreve `south/*`, `at = 18` cancela |
-| sub6 | 10.0.2.36 | `subscriber6.conf` | humidade e partículas, G2 (usar nos ensaios SIGSTOP) |
-
-Ordem: captura no broker1, broker1, os seis subscribers e depois os três publishers,
-sem demoras longas (o `start_after` de 5 s dá tempo para todos subscreverem). Cada
-processo corre no seu nó, por exemplo:
-
-```sh
-"$PROJECT/run.sh" subscriber --id sub2 --config "$PROJECT/configs/core/fase3/subscriber2.conf"
-"$PROJECT/run.sh" publisher  --id pub3 --config "$PROJECT/configs/core/fase3/publisher3.conf"
-```
-
-### Resultado esperado
-
-| Subscriber | Publicações únicas | Garantia efetiva | Duplicados no log |
-| --- | --- | --- | --- |
-| sub1 | 800 (400 temperatura + 400 humidade) | temperatura G1, humidade G2 | só de temperatura |
-| sub2 | 800, **uma linha por chegada** apesar dos dois filtros | igual a sub1 | só de temperatura |
-| sub3 | 400 (temperatura) | G1 (o fluxo é G1) | permitidos |
-| sub4 | 200 (partículas) | G1 (a subscrição é G1) | permitidos |
-| sub5 | só partículas publicadas entre ~12 e ~18 s do seu arranque (≈ 60); nada antes nem depois | G2 | nenhum |
-| sub6 | 600 (400 humidade + 200 partículas) | G2 | **nenhum** |
-
-Comparar cada subscriber só com os tópicos que pediu (copiar os logs para uma
-diretoria comum antes):
-
-```sh
-cat /tmp/tp2-publisher*.log | awk '{print $3, $4}' | sort -u > /tmp/pub.ids
-awk '{print $3, $4}' /tmp/tp2-subscriber1.log | sort -u > /tmp/s1.ids
-grep '^north/' /tmp/pub.ids | comm -3 - /tmp/s1.ids          # vazio = exatamente o que pediu
-awk '{print $3, $4}' /tmp/tp2-subscriber6.log | sort | uniq -d | wc -l   # G2: tem de dar 0
-```
-
-Padrões para os outros: sub2 `^north/`; sub3 `^north/station7/temperature `;
-sub4 `^south/`; sub6 `^(north/station7/humidity|south/station1/particles) `
-(com `grep -E`).
-
-### Ensaios e capturas
-
-1. **Baseline** sem perdas e **10 % de perda na L1** (secção 3): os resultados da
-   tabela mantêm-se; com perda aparecem duplicados só onde a garantia efetiva é G1.
-2. **SIGSTOP de 3 s no sub6** durante as publicações: recupera tudo sem duplicados;
-   os outros subscribers não abrandam.
-3. **SIGSTOP de 8 s no sub6**: é expulso ao fim de 5 s sem ACKs; os outros recebem tudo.
-
-Na captura do broker1 mostrar: um só DELIVER por publicação para 10.0.2.32 (sub2,
-filtros sobrepostos); nenhum datagrama para 10.0.2.35 (sub5) fora da janela 12–18 s;
-DELIVERs para os outros subscribers a continuar enquanto o sub6 está parado; e, no
-sub6, o mesmo `message_id` a chegar com `transmission_id` diferente de um DELIVER
-para outro subscriber.
-
-Este cenário foi corrido em localhost com estas mesmas configurações (só os
-endereços e os caminhos dos logs trocados), com 10 % de perda em todos os processos
-e SIGSTOP de 3 s no sub6: todos os subscribers receberam exatamente o esperado e
-não houve duplicados em G2. Não substitui o ensaio no CORE.
-
-## 7. Fase 4 — três brokers
-
-As configurações estão em `configs/core/fase4/`. Os brokers formam a linha
-broker1 — broker2 — broker3 através das chaves `peer`; pela regra do protocolo
-(o de IP menor abre a sessão), o broker1 liga-se ao broker2 e o broker2 ao broker3.
-
-| Nó | Configuração | Liga-se a | O que faz |
-| --- | --- | --- | --- |
-| broker1 (10.0.3.20) | `broker1.conf` | — | `peer` = broker2 |
-| broker2 (10.0.4.20) | `broker2.conf` | — | `peer` = broker1 e broker3 |
-| broker3 (10.0.5.20) | `broker3.conf` | — | `peer` = broker2 |
-| pub1 | `publisher1.conf` | broker1 | `north/station7/temperature`, G1, 400 a 20/s |
-| pub2 | `publisher2.conf` | broker1 | `north/station7/humidity`, G2, 400 a 20/s |
-| pub3 | `publisher3.conf` | broker3 | `south/station1/particles`, G2, 200 a 10/s |
-| sub1 | `subscriber1.conf` | broker3 | `north/*` G2 — a dois brokers de distância |
-| sub2 | `subscriber2.conf` | broker3 | `east/*`; `at = 12` subscreve a humidade, `at = 18` cancela |
-| sub3 | `subscriber3.conf` | broker2 | temperatura G1 — subscriber no broker do meio |
-| sub4 | `subscriber4.conf` | broker1 | `south/*` G2 — sentido inverso, recebe do broker3 |
-
-Ordem: capturas, os três brokers, os subscribers e por fim os publishers. Os
-brokers podem arrancar por qualquer ordem: quem abre a sessão volta a tentar a cada
-100 ms até o vizinho responder.
-
-### Resultado esperado
-
-| Subscriber | Publicações únicas | Duplicados no log |
+| 1.º byte | Mensagem | Filtro de visualização |
 | --- | --- | --- |
-| sub1 | 800 (temperatura e humidade, vindas do broker1) | só de temperatura (G1) |
-| sub2 | só humidade publicada entre ~12 e ~18 s do seu arranque (≈ 120) | nenhum |
-| sub3 | 400 (temperatura) | permitidos (G1) |
-| sub4 | 200 (partículas, vindas do broker3) | nenhum (G2) |
+| `10` `20` | HELLO, WELCOME | `tcp.port == 7310` |
+| `34` `38` `40` `50` `60` `70` | SUBSCRIBE G1/G2, UNSUBSCRIBE, OK, ERROR, BYE | `tcp.port == 7310` |
+| `84` `88` | PUBLISH G1 / G2 | `udp && (data.data[0] == 84 \|\| data.data[0] == 88)` |
+| `94` `98` | DELIVER G1 / G2 | `udp && (data.data[0] == 94 \|\| data.data[0] == 98)` |
+| `a0` | ACK (9 bytes) | `udp && data.data[0] == a0` |
 
-Para cada um, comparar com os logs dos publishers como na secção 6.
-
-### Ensaios
-
-1. **Baseline** e **10 % de perda** nas ligações L2 e L3 (entre os brokers).
-2. **Subscrição tardia:** verificar que o sub2 só recebe humidade na janela das ações
-   `at`, embora o publisher esteja no broker1, a dois brokers de distância.
-3. **Falha do broker do meio:** SIGSTOP ao broker2 durante 2 s (recupera tudo) e
-   durante 8 s (as sessões com ele são fechadas por falta de ACKs e as publicações
-   pendentes para ele perdem-se; ao retomar, o broker1 volta a ligar-se e as
-   publicações seguintes voltam a chegar).
-
-### Medir o custo de cada ligação (relatório, §8.2)
-
-Capturar em cada broker e contar, por par de brokers, os datagramas e os pacotes de
-controlo:
+Juntar `&& ip.addr == 10.0.2.32` para ver só um nó. Numa mensagem TCP, o tipo só
+aparece em `data.data[0]` se ela começar no início do segmento; usar
+*Follow TCP Stream* para ver a sequência completa. Para contar na consola, usar o
+mesmo 1.º byte com tcpdump, como na função `custo`:
 
 ```sh
-# no broker2: tudo o que passa nas suas duas ligações entre brokers
-tcpdump -i any -nn -w /tmp/tp2-b2.pcap 'host 10.0.3.20 or host 10.0.5.20'
-# depois, por ligação e por plano
-tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.3.20' | wc -l   # dados broker1 ↔ broker2
-tcpdump -nn -r /tmp/tp2-b2.pcap 'tcp and host 10.0.3.20' | wc -l   # controlo broker1 ↔ broker2
-tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.5.20' | wc -l   # dados broker2 ↔ broker3
+tcpdump -nn -r /tmp/tp2-f3-base.pcap 'dst host 10.0.2.32 and udp[8] & 0xf0 = 0x90' | wc -l   # DELIVER para sub2
 ```
 
-**Tráfego esperado com flooding:** cada publicação atravessa **todas** as ligações
-da linha, uma vez em cada, haja ou não interessados do outro lado. Neste cenário,
-sem perdas: broker1 → broker2 e broker2 → broker3 levam 800 PUBLISH cada
-(temperatura e humidade); broker3 → broker2 e broker2 → broker1 levam 200
-(partículas); cada PUBLISH tem o seu ACK. No controlo, entre brokers, só há o
-HELLO/WELCOME de cada sessão: as subscrições não saem do broker onde foram feitas.
-Com perdas, a diferença são as retransmissões.
+## 5. Fase 1 — uma publicação de ponta a ponta
 
-Neste cenário o flooding coincide com o mínimo necessário, porque todos os tópicos
-publicados têm interessados do outro lado de cada ligação. Para mostrar o custo do
-flooding, basta acrescentar um publisher de um tópico que ninguém subscreve (por
-exemplo `west/station1/wind` no broker1): as suas publicações atravessam na mesma
-as duas ligações até ao broker3.
+Nós: broker1, sub1, pub1. Captura no **broker1**. O pub1 publica uma temperatura
+(G1) e uma humidade (G2); o sub1 subscreve `north/station7/*` em G2.
 
-O flooding foi testado em localhost com três brokers em linha (endereços e portas
-trocados), com 10 % de perda em todos os processos e com o broker do meio parado
-8 s: todos os subscribers receberam o esperado, sem duplicados em G2, e cada
-publicação atravessou cada ligação uma vez. Não substitui o ensaio no CORE.
+```sh
+verifica 1 sub1 '^north/'      # esperado: pedidas 2 | recebidas 2 | em falta 0 | não pedidas 0 | repetidas 0
+cat /tmp/tp2-f1-pub1.log /tmp/tp2-f1-sub1.log
+```
 
-## 7. Fase 4 — três brokers
+Na captura deve ver-se, por esta ordem para cada cliente: ligação TCP, HELLO
+(`10`), WELCOME (`20`), e só depois o primeiro datagrama. Depois: SUBSCRIBE G2
+(`38`) e OK (`50`); para a temperatura, PUBLISH G1 (`84`) → ACK (`a0`) →
+DELIVER G1 (`94`) → ACK; para a humidade, PUBLISH G2 (`88`) → ACK → DELIVER G2
+(`98`) → ACK (as duas publicações partem ao mesmo tempo e podem aparecer
+intercaladas); no fim, BYE (`70`) de cada cliente e OK. Esta
+captura dá os valores reais de todos os campos para o **diagrama de sequência
+(dry run)** do relatório: mostrar que o `message_id` e o tópico são iguais no
+PUBLISH e no DELIVER, e que o `transmission_id` e o `session_id` mudam no broker.
 
-As configurações estão em `configs/core/fase4/`. Os brokers formam a linha
-broker1 — broker2 — broker3 através das chaves `peer`; pela regra do protocolo
-(o de IP menor abre a sessão), o broker1 liga-se ao broker2 e o broker2 ao broker3.
+## 6. Fase 2 — G1 com perdas e expulsão
 
-| Nó | Configuração | Liga-se a | O que faz |
-| --- | --- | --- | --- |
-| broker1 (10.0.3.20) | `broker1.conf` | — | `peer` = broker2 |
-| broker2 (10.0.4.20) | `broker2.conf` | — | `peer` = broker1 e broker3 |
-| broker3 (10.0.5.20) | `broker3.conf` | — | `peer` = broker2 |
-| pub1 | `publisher1.conf` | broker1 | `north/station7/temperature`, G1, 400 a 20/s |
-| pub2 | `publisher2.conf` | broker1 | `north/station7/humidity`, G2, 400 a 20/s |
-| pub3 | `publisher3.conf` | broker3 | `south/station1/particles`, G2, 200 a 10/s |
-| sub1 | `subscriber1.conf` | broker3 | `north/*` G2 — a dois brokers de distância |
-| sub2 | `subscriber2.conf` | broker3 | `east/*`; `at = 12` subscreve a humidade, `at = 18` cancela |
-| sub3 | `subscriber3.conf` | broker2 | temperatura G1 — subscriber no broker do meio |
-| sub4 | `subscriber4.conf` | broker1 | `south/*` G2 — sentido inverso, recebe do broker3 |
+Nós: broker1, sub1, pub1. Captura no **broker1**, um ficheiro por ensaio. O pub1
+publica 800 temperaturas G1 em 40 s; o sub1 pede-as em G1.
 
-Ordem: capturas, os três brokers, os subscribers e por fim os publishers. Os
-brokers podem arrancar por qualquer ordem: quem abre a sessão volta a tentar a cada
-100 ms até o vizinho responder.
+```sh
+verifica 2 sub1 '^north/station7/temperature '
+```
 
-### Resultado esperado
-
-| Subscriber | Publicações únicas | Duplicados no log |
+| Ensaio | Como | Resultado esperado |
 | --- | --- | --- |
-| sub1 | 800 (temperatura e humidade, vindas do broker1) | só de temperatura (G1) |
-| sub2 | só humidade publicada entre ~12 e ~18 s do seu arranque (≈ 120) | nenhum |
-| sub3 | 400 (temperatura) | permitidos (G1) |
-| sub4 | 200 (partículas, vindas do broker3) | nenhum (G2) |
+| 2.1 Base | sem perdas | pedidas 800, em falta 0, não pedidas 0, repetidas 0 |
+| 2.2 Perdas | 10 % na **L1** | em falta 0; repetidas ≥ 0 (G1 não elimina duplicados; com 800 mensagens costuma haver) |
+| 2.3 SIGSTOP curto | sub1 parado 2 s durante as publicações | em falta 0; o sub1 mantém a sessão |
+| 2.4 SIGSTOP longo | sub1 parado 8 s durante as publicações | o broker fecha a sessão ~5 s depois do último ACK; ao retomar, o sub1 termina; nenhuma linha no log depois da hora da paragem |
+| 2.5 Sem dados | arrancar broker1 e sub1, esperar 10 s, só depois o pub1 | o sub1 **não** é expulso (não havia nada por entregar): em falta 0 |
 
-Para cada um, comparar com os logs dos publishers como na secção 6.
+Na captura:
+- **2.2:** um PUBLISH/DELIVER sem ACK é repetido ~250 ms depois com o mesmo
+  `transmission_id`, e só esse (retransmissão seletiva); várias publicações
+  seguem antes de chegarem os ACK (pipelining).
+- **2.3:** os DELIVER para o sub1 repetem-se a cada ~250 ms enquanto está parado.
+- **2.4:** FIN do broker1 para o sub1 cerca de 5 s depois do último ACK do sub1, e
+  depois disso nenhum DELIVER para ele (`ip.addr == 10.0.2.31`). Confirmar no log:
+  a 1.ª coluna de `tail -n 1 /tmp/tp2-f2-sub1.log` é anterior à hora da paragem
+  escrita pelo `date`.
 
-### Ensaios
+## 7. Fase 3 — vários publishers e subscribers, G2
 
-1. **Baseline** e **10 % de perda** nas ligações L2 e L3 (entre os brokers).
-2. **Subscrição tardia:** verificar que o sub2 só recebe humidade na janela das ações
-   `at`, embora o publisher esteja no broker1, a dois brokers de distância.
-3. **Falha do broker do meio:** SIGSTOP ao broker2 durante 2 s (recupera tudo) e
-   durante 8 s (as sessões com ele são fechadas por falta de ACKs e as publicações
-   pendentes para ele perdem-se; ao retomar, o broker1 volta a ligar-se e as
-   publicações seguintes voltam a chegar).
+Nós: broker1, pub1–3, sub1–6. Captura no **broker1**.
 
-### Medir o custo de cada ligação (relatório, §8.2)
-
-Capturar em cada broker e contar, por par de brokers, os datagramas e os pacotes de
-controlo:
+| Nó | IP | O que faz |
+| --- | --- | --- |
+| pub1 | 10.0.1.10 | `north/station7/temperature`, G1, 600 a 20/s |
+| pub2 | 10.0.1.11 | `north/station7/humidity`, G2, 600 a 20/s |
+| pub3 | 10.0.1.12 | `south/station1/particles`, G2, 300 a 10/s |
+| sub1 | 10.0.2.31 | `north/*` G2 |
+| sub2 | 10.0.2.32 | `north/*` G2 **e** `north/station7/*` G1 (filtros sobrepostos) |
+| sub3 | 10.0.2.33 | `north/station7/temperature` G2, num fluxo G1 |
+| sub4 | 10.0.2.34 | `south/*` G1, num fluxo G2 |
+| sub5 | 10.0.2.35 | `east/*` G2 (nada); aos 18 s subscreve `south/*`, aos 26 s cancela |
+| sub6 | 10.0.2.36 | humidade e partículas, G2 (ensaios SIGSTOP) |
 
 ```sh
-# no broker2: tudo o que passa nas suas duas ligações entre brokers
-tcpdump -i any -nn -w /tmp/tp2-b2.pcap 'host 10.0.3.20 or host 10.0.5.20'
-# depois, por ligação e por plano
-tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.3.20' | wc -l   # dados broker1 ↔ broker2
-tcpdump -nn -r /tmp/tp2-b2.pcap 'tcp and host 10.0.3.20' | wc -l   # controlo broker1 ↔ broker2
-tcpdump -nn -r /tmp/tp2-b2.pcap 'udp and host 10.0.5.20' | wc -l   # dados broker2 ↔ broker3
+verifica 3 sub1 '^north/'
+verifica 3 sub2 '^north/'
+verifica 3 sub3 '^north/station7/temperature '
+verifica 3 sub4 '^south/'
+verifica 3 sub5 '^south/'
+verifica 3 sub6 '^(north/station7/humidity|south/station1/particles) '
 ```
 
-**Mínimo necessário:** uma publicação só tem de atravessar uma ligação se do outro
-lado houver um subscriber interessado. Neste cenário, sem perdas: broker1 → broker2
-leva 800 PUBLISH (temperatura para o sub3 e para o sub1, humidade para o sub1 e o
-sub2); broker2 → broker3 leva 800; broker3 → broker2 → broker1 leva 200 (partículas
-para o sub4); cada PUBLISH tem o seu ACK. O controlo é um SUBSCRIBE e um OK por filtro
-e por ligação, mais um UNSUBSCRIBE e um OK quando o sub2 cancela. Com perdas, a
-diferença para o mínimo são as retransmissões.
+| Subscriber | Pedidas | Garantia efetiva | Linhas repetidas |
+| --- | --- | --- | --- |
+| sub1 | 1200 | temperatura G1, humidade G2 | só de temperatura |
+| sub2 | 1200, **uma linha por chegada** apesar dos dois filtros | igual ao sub1 | só de temperatura |
+| sub3 | 600 | G1 (o fluxo é G1) | permitidas |
+| sub4 | 300 | G1 (a subscrição é G1) | permitidas |
+| sub5 | só as partículas da janela 18–26 s (≈ 80): **em falta ≈ 220 é o esperado**, não pedidas 0 | G2 | 0 |
+| sub6 | 900 | G2 | **0, sempre** |
 
-Este cenário foi corrido em localhost com estas configurações (endereços e portas
-trocados, mantendo a mesma ordem entre brokers) e 10 % de perda em todos os
-processos: todos os subscribers receberam exatamente o esperado, sem duplicados em
-G2. Não substitui o ensaio no CORE.
+| Ensaio | Como | Resultado esperado |
+| --- | --- | --- |
+| 3.1 Base | sem perdas | tabela acima, sem linhas repetidas |
+| 3.2 Perdas | 10 % na **L1** | em falta 0; repetidas só nos tópicos com garantia efetiva G1 |
+| 3.3 SIGSTOP curto | sub6 parado 3 s | sub6: em falta 0, repetidas 0; os outros não abrandam |
+| 3.4 SIGSTOP longo | sub6 parado 8 s | sub6 expulso ao fim de 5 s; todos os outros completos |
 
+Na captura:
+- **Filtros sobrepostos:** o número de DELIVER para o sub2 (10.0.2.32) é igual ao
+  do sub1 (10.0.2.31): uma cópia por publicação, decidida no broker.
+
+  ```sh
+  for ip in 10.0.2.31 10.0.2.32; do tcpdump -nn -r /tmp/tp2-f3-base.pcap "dst host $ip and udp[8] & 0xf0 = 0x90" | wc -l; done
+  ```
+
+- **Seletividade e cancelamento:** os DELIVER para o sub5 só existem entre o
+  SUBSCRIBE e o UNSUBSCRIBE dele (~8 s); nenhum antes nem depois:
+
+  ```sh
+  tcpdump -nn -tttt -r /tmp/tp2-f3-base.pcap 'dst host 10.0.2.35 and udp[8] & 0xf0 = 0x90' | sed -n '1p;$p'
+  ```
+
+- **Garantia no cabeçalho:** DELIVER de temperatura com `94` (G1) e de humidade
+  com `98` (G2), mesmo para o sub2 que tem um filtro G1.
+- **Independência (3.3/3.4):** enquanto o sub6 está parado, os DELIVER para os
+  outros continuam ao mesmo ritmo; o mesmo `message_id` vai para subscribers
+  diferentes com `transmission_id` diferentes.
+
+## 8. Fase 4 — três brokers em linha (flooding)
+
+Nós: broker1–3, pub1–3, sub1–4. Os subscribers continuam todos na sw2, mas cada um
+liga-se ao broker da sua configuração. O broker1 abre a sessão com o broker2 e o
+broker2 com o broker3 (o de IP menor abre); os brokers podem arrancar por qualquer
+ordem. Captura no **broker2** (vê as duas ligações entre brokers); opcionalmente
+também no broker1 e no broker3.
+
+| Nó | Liga-se a | O que faz |
+| --- | --- | --- |
+| broker1 | broker2 | `peer` = broker2 |
+| broker2 | broker1, broker3 | `peer` = broker1 e broker3 |
+| broker3 | broker2 | `peer` = broker2 |
+| pub1 | broker1 | `north/station7/temperature` G1 600 a 20/s **e** `south/station3/temperature` G1 300 a 10/s |
+| pub2 | broker1 | `north/station7/humidity` G2, 600 a 20/s |
+| pub3 | broker3 | `south/station1/particles` G2, 300 a 10/s |
+| sub1 | broker3 | `north/*` G2, a dois brokers dos publishers |
+| sub2 | broker3 | `east/*`; aos 18 s subscreve a humidade, aos 26 s cancela |
+| sub3 | broker2 | temperatura G1, no broker do meio |
+| sub4 | broker1 | `south/*` G2: partículas vindas do broker3 e `south/station3` local |
+
+```sh
+verifica 4 sub1 '^north/'
+verifica 4 sub2 '^north/station7/humidity '
+verifica 4 sub3 '^north/station7/temperature '
+verifica 4 sub4 '^south/'
+```
+
+| Subscriber | Pedidas | Linhas repetidas |
+| --- | --- | --- |
+| sub1 | 1200 | só de temperatura (G1) |
+| sub2 | só a humidade da janela 18–26 s (≈ 160): **em falta ≈ 440 é o esperado**, não pedidas 0 | 0 |
+| sub3 | 600 | permitidas (G1) |
+| sub4 | 600 (300 partículas + 300 `south/station3/temperature`) | só de `south/station3/temperature` (fluxo G1) |
+
+| Ensaio | Como | Resultado esperado |
+| --- | --- | --- |
+| 4.1 Base | sem perdas | tabela acima, sem linhas repetidas; custo por ligação como abaixo |
+| 4.2 Perdas | 10 % na **L2** e na **L3** (as ligações entre brokers) | em falta 0; repetidas só em G1 |
+| 4.3 Subscrição tardia | (no próprio 4.1) | o sub2, no broker3, recebe humidade publicada no broker1 só a partir do SUBSCRIBE dos 18 s |
+| 4.4 Broker do meio parado 2 s | SIGSTOP ao broker2 (como em §3) | em falta 0 em todos |
+| 4.5 Broker do meio parado 8 s | SIGSTOP ao broker2 | broker1 e broker3 fecham a sessão com ele ao fim de 5 s; perdem-se as publicações que atravessavam o broker2 nesse período (em falta > 0 no sub1, sub3 e sub4, todas dessa janela); ao retomar, o broker1 volta a ligar-se e as seguintes chegam |
+
+**Custo por ligação (relatório, §8.2).** Com a captura do broker2 do ensaio 4.1:
+
+```sh
+custo /tmp/tp2-f4-base.pcap 10.0.3.20 10.0.4.20     # broker1 → broker2
+custo /tmp/tp2-f4-base.pcap 10.0.4.20 10.0.3.20     # broker2 → broker1
+custo /tmp/tp2-f4-base.pcap 10.0.4.20 10.0.5.20     # broker2 → broker3
+custo /tmp/tp2-f4-base.pcap 10.0.5.20 10.0.4.20     # broker3 → broker2
+```
+
+| Sentido | PUBLISH com flooding | Mínimo necessário | ACK |
+| --- | --- | --- | --- |
+| broker1 → broker2 | 1500 | 1200 | 300 |
+| broker2 → broker1 | 300 | 300 | 1500 |
+| broker2 → broker3 | 1500 | 1200 | 300 |
+| broker3 → broker2 | 300 | 300 | 1500 |
+
+As 300 a mais em cada sentido "para a direita" são o `south/station3/temperature`,
+que só o sub4 (no broker1) pede: com flooding atravessa a linha inteira na mesma.
+É esse o custo do flooding; com propagação de subscrições não sairia do broker1,
+mas cada subscrição passaria a viajar entre brokers. No TCP entre brokers só há a
+sessão (ligação, HELLO, WELCOME e o fecho), porque as subscrições não saem do
+broker onde foram feitas. Com perdas, os PUBLISH a mais são retransmissões.
+
+## 9. O que guardar para o relatório
+
+Por ensaio: a captura (`.pcap`), os logs de todos os processos dessa fase, a saída
+de `verifica` (e de `custo` na Fase 4), as condições (que ligação, que perda) e as
+horas de SIGSTOP/SIGCONT. Guardar também a sessão CORE e as versões da VM, do CORE
+e do Python. Os logs de cada ensaio têm de ser copiados antes do seguinte, porque
+são reescritos:
+
+```sh
+mkdir -p ~/tp2-resultados/f3-base && cp /tmp/tp2-f3-* ~/tp2-resultados/f3-base/
+```
+
+O enunciado (§8.2) pede, em particular, que as capturas mostrem:
+
+| Pedido | Onde |
+| --- | --- |
+| sessão TCP antes do 1.º datagrama de cada cliente | qualquer captura (§5) |
+| quantos datagramas seguem antes de o outro lado responder; o que é retransmitido depois de uma perda | ensaio 2.2 |
+| nenhum datagrama para um subscriber que não pediu o tópico, ou que já o cancelou | sub5 na Fase 3 |
+| datagramas recebidos por entrega com filtros sobrepostos | sub2 na Fase 3 |
+| datagramas por publicação e pacotes de controlo em cada ligação entre brokers, comparados com o mínimo | `custo` na Fase 4 |

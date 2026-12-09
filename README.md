@@ -37,5 +37,6 @@ arquivo noutra diretoria e lançando os três papéis a partir daí.
 
 Fases 1 a 3 implementadas (sessão, G1 e G2 com perdas, expulsão, fan-out,
 filtros sobrepostos, ações `at`) e Fase 4 (brokers vizinhos ligados por `peer`,
-com flooding e split horizon). Configurações para o CORE em `configs/core/`
-(`fase3/` e `fase4/`).
+com flooding e split horizon). Configurações para o CORE em `configs/core/`,
+uma pasta por fase (`fase1/` a `fase4/`); o procedimento de cada ensaio está em
+[docs/core.md](docs/core.md).
