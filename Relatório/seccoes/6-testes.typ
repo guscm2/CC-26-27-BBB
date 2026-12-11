@@ -12,8 +12,8 @@ Todos os ensaios correram no CORE, na topologia fixa do enunciado
 10.0.11.0/24 a 10.0.14.0/24, e cinco LAN, uma por papel. Os publishers (sw1) e os
 subscribers (sw2) estão em r1; broker1, broker2 e broker3 estão sozinhos nas
 LAN de r2, r3 e r4. O encaminhamento é o OSPF dos routers; antes de cada sessão
-de ensaios confirmou-se com `ping` e `traceroute` que todas as LAN se alcançavam
-(@fig:traceroute): a partir do pub1, o broker1 fica a dois routers (r1 e r2, pela
+de ensaios confirmou-se com `ping` e `traceroute` que todas as LAN se alcançavam:
+a partir do pub1, o broker1 fica a dois routers (r1 e r2, pela
 L1), o broker2 a três (r1, r2 e r3, pela L1 e pela L2) e o broker3 a dois (r1 e
 r4, pela L4). Nas três primeiras fases só corre o broker1, e uma publicação
 atravessa a L1 duas vezes, do publisher ao broker e de volta ao subscriber; na
@@ -24,11 +24,6 @@ quarta correm os três.
   caption: [A topologia dos ensaios no CORE, com os endereços de cada interface.],
 ) <fig:topologia>
 
-#figure(
-  image("../figuras/traceroute.png", width: 65%),
-  caption: [`traceroute` do pub1 para os três brokers, na consola do pub1.],
-) <fig:traceroute>
-
 *Como se correram os ensaios.* Na Fase 1, cada processo foi lançado à mão na
 consola do seu nó. A partir da Fase 2, um _script_ corrido no terminal da VM lança
 cada processo dentro do seu nó do CORE (com `vcmd`), sempre a partir de `/tmp` e
@@ -36,7 +31,7 @@ com o caminho completo do `run.sh`; introduz as perdas e as paragens nos instant
 previstos e guarda, por ensaio, os registos, a captura e a hora de cada ação. As
 perdas são introduzidas com `tc qdisc replace dev <if> root netem loss 10%` nas
 interfaces dos dois routers de cada ponta da ligação, pelo que afetam os dois
-sentidos. Um subscriber é parado e retomado com `pkill -STOP` e `pkill -CONT` ao
+sentidos. Um subscriber é parado e retomado com #box[`pkill -STOP`] e #box[`pkill -CONT`] ao
 seu processo (o `run.sh` faz `exec`, pelo que o processo é o grupo inteiro), e a
 hora de cada sinal é registada com `date +%s%3N`, no mesmo relógio dos registos.
 
@@ -48,19 +43,9 @@ e um subscriber (sub1). O pub1 publica uma temperatura em G1
 (`north/station7/temperature`) e uma humidade em G2 (`north/station7/humidity`);
 o sub1 subscreve `north/station7/*` em G2. Cada processo foi lançado na consola
 do seu nó pelo `run.sh`, com a configuração da fase indicada por caminho
-absoluto (@fig:f1-arranque), e terminou sozinho ao fim de `duration` ou `drain`.
+absoluto, e terminou sozinho ao fim de `duration` ou `drain`.
 A captura foi feita no broker1 com `tcpdump`, só nas portas do sistema (TCP 7310
 e UDP 7311), e registou 33 pacotes.
-
-#figure(
-  placement: none,
-  stack(dir: ttb, spacing: 1.5mm,
-    image("../figuras/f1-cmd-broker.png", width: 100%),
-    image("../figuras/f1-cmd-sub.png", width: 100%),
-    image("../figuras/f1-cmd-pub.png", width: 100%),
-  ),
-  caption: [Fase 1: arranque do broker1, do sub1 e do pub1, cada um na consola do seu nó.],
-) <fig:f1-arranque>
 
 *Registos.* Os dois registos (@fig:f1-resultado) têm o formato
 `<timestamp_ms> <id> <tópico> <message_id>` e as mesmas duas publicações: o sub1
@@ -73,41 +58,28 @@ Cada entrega ficou registada no mesmo milissegundo da publicação.
 
 #figure(
   placement: none,
-  image("../figuras/f1-logs.png", width: 70%),
+  image("../figuras/f1-logs.png", width: 52%),
   caption: [Fase 1: os registos do pub1 e do sub1, e a hora do sistema em
     milissegundos Unix.],
 ) <fig:f1-resultado>
 
-*Captura.* A @fig:f1-captura mostra o tráfego de cada cliente, com uma coluna
-com os bytes de cada mensagem, cujo primeiro byte dá o tipo (@sec:protocolos).
-No sub1 (@fig:f1-captura a), depois da ligação TCP (pacotes 1–3), o cliente
-envia o HELLO (`10`, papel 2, porta UDP `da35` = 55861) e o broker responde com
-o WELCOME (`20`), que traz o `session_id` (`6f2422d8`) e a porta de dados do
-broker (`1c8f` = 7311): é por aqui que o cliente a conhece. Seguem-se o
-SUBSCRIBE G2 (`38`) de `north/station7/*` e o OK (`50`). Só depois, aos 4,1 s,
-aparece o primeiro datagrama: o DELIVER G1 da temperatura (`94`) e o DELIVER G2
-da humidade (`98`), ambos com o `session_id` do WELCOME e os `message_id` 1 e 2
-dos registos, enviados um a seguir ao outro antes de chegar qualquer ACK; os
-dois ACK (`a0`, 9 bytes) confirmam os `transmission_id` 1 e 2.
-
-No pub1 (@fig:f1-captura b) a sessão segue o mesmo padrão (HELLO com papel 1 e
-porta `d5bc` = 54716, WELCOME com outro `session_id`, `f489b2f1`). O primeiro
-datagrama, o PUBLISH G1 (`84`), parte 3,02 s depois do WELCOME, que é o
-`start_after` da configuração; o PUBLISH G2 (`88`) segue logo atrás, e o broker
-confirma os dois. Como tudo ficou confirmado, o pub1 não espera o `drain` e
-envia logo o BYE (`70`).
-
-Em ambos, o fecho é igual: o cliente envia o BYE e fecha a ligação sem esperar
-resposta; o OK do broker chega a um socket já fechado, e o sistema operativo do
-cliente responde com RST (último pacote de cada lista).
+*Captura* (@fig:f1-captura). Nos dois clientes, a ligação TCP, o HELLO e o
+WELCOME vêm antes do primeiro datagrama UDP. O WELCOME traz o `session_id` e a porta
+de dados do broker (`1c8f` = 7311): é por ele que o cliente a conhece. No sub1,
+seguem-se o SUBSCRIBE e o OK, e só aos 4,1 s chegam os dois DELIVER (`94` e `98`),
+com os `message_id` 1 e 2 dos registos, um a seguir ao outro e antes de qualquer ACK.
+No pub1, o primeiro PUBLISH parte 3,02 s depois do WELCOME, o `start_after` da
+configuração, e o BYE segue logo que os dois estão confirmados, sem esperar pelo
+`drain`. O RST no fim de cada lista é o do fecho sem esperar pelo OK
+(@sec:decisoes).
 
 #figure(
   placement: none,
   stack(dir: ttb, spacing: 1mm,
-    image("../figuras/ws-f1-sub1.png", width: 100%),
+    image("../figuras/ws-f1-sub1.png", width: 88%),
     align(center, text(8pt)[(a) sub1]),
     v(1mm),
-    image("../figuras/ws-f1-pub1.png", width: 100%),
+    image("../figuras/ws-f1-pub1.png", width: 88%),
     align(center, text(8pt)[(b) pub1]),
   ),
   caption: [Fase 1: o tráfego de cada cliente na captura do broker1. A coluna
@@ -133,7 +105,8 @@ duplicados, e cada ACK perdido faz chegar outra vez uma publicação já recebid
 Com a paragem de 2 s registou as 500 em 706 linhas, porque as retransmissões que
 ficaram à espera no socket durante a paragem foram registadas quando retomou. Com a de
 8 s, registou só 118, todas anteriores à paragem: a última linha é de 3 ms
-depois do SIGSTOP, e nada do que foi publicado depois foi entregue.
+depois do `date` que antecede o SIGSTOP, o tempo de o sinal chegar ao processo, e
+nada do que foi publicado depois foi entregue.
 
 *Captura* (@tab:f2-resultados). Sem perdas, cada DELIVER teve o seu ACK e nada
 foi retransmitido. Com perdas, 111 DELIVER foram retransmitidos, entre
@@ -167,7 +140,8 @@ sessão fechada e terminou.
   caption: [Ensaio 2.2: DELIVER (`94`) e ACK (`a0`) entre o broker1 e o sub1, com
     o tempo contado a partir do pacote 1474; os bytes 2–5 são o
     `transmission_id`. A preto, os dois DELIVER perdidos (`…157`, `…159`) e as
-    suas repetições, 0,27 s depois; os do meio, já confirmados, não se repetem.],
+    suas repetições, 0,27 e 0,29 s depois; os do meio, já confirmados, não se
+    repetem.],
 ) <fig:f2-retransmissao>
 
 #figure(
@@ -177,7 +151,7 @@ sessão fechada e terminou.
     fecha a sessão, 10,965 − 5,936 = 5,03 s depois do último ACK.],
 ) <fig:f2-expulsao>
 
-== Vários subscritores e G2 (Fase 3) <sec:testes-fase3>
+== Vários subscribers e G2 (Fase 3) <sec:testes-fase3>
 
 *Condições e carga.* Um broker, três publishers e seis subscribers. O pub1
 publica 500 temperaturas em G1 e o pub2 500 humidades em G2, ambos a 40 por
@@ -222,8 +196,13 @@ subscriber parado não atrasa os outros.
 *Captura.* A @fig:f3-fanout mostra o fan-out: cada PUBLISH dá origem a um
 DELIVER por subscriber interessado, em menos de 2 ms, e o 1.º byte de cada um dá
 a garantia da @tab:f3-subs. O sub2 recebe um só DELIVER por publicação, com a
-garantia mais forte dos seus filtros sem passar a do fluxo. Na @fig:f3-sub5, o
-sub5 só recebe DELIVER entre o SUBSCRIBE e o UNSUBSCRIBE de `south/*`. A
+garantia mais forte dos seus filtros sem passar a do fluxo. Nenhum subscriber
+recebe um DELIVER de um tópico que não pediu. No 3.1, o sub5 não recebe nada
+enquanto só tem o filtro `east/*`; o SUBSCRIBE de `south/*` chega ao broker aos
+7,007 s da captura e o primeiro DELIVER sai 18 ms depois; o último sai aos 11,979 s, 40 ms
+antes do UNSUBSCRIBE, e daí até ao BYE não há mais nenhum. Os 100 DELIVER que
+recebeu estão todos dentro dessa janela, como os do sub2 da Fase 4
+(@fig:f4-sub2). A
 @fig:f3-g2 mostra o G2: enquanto o sub6 esteve parado, o broker enviou-lhe a
 humidade 112 doze vezes; quando retomou, o sub6 confirmou seis cópias, e
 registou-a uma só vez. Nessa paragem, o broker retransmitiu ao sub6 em rajadas,
@@ -243,15 +222,6 @@ quando se perdia.
     subscribers interessados (10.0.2.31–36 = sub1–sub6). O 1.º byte é o tipo e a
     garantia (`84`/`94` G1, `88`/`98` G2); o 14.º é o comprimento do tópico.],
 ) <fig:f3-fanout>
-
-#figure(
-  placement: none,
-  image("../figuras/ws-3-sub5.png", width: 100%),
-  caption: [Ensaio 3.1: o controlo do sub5 (SUBSCRIBE `38`, OK `50`,
-    UNSUBSCRIBE `40`, BYE `70`) e os DELIVER G2 (`98`) que recebe. A preto, o
-    SUBSCRIBE e o UNSUBSCRIBE de `south/*`; omitem-se os 95 DELIVER entre os
-    pacotes 3531 e 7339.],
-) <fig:f3-sub5>
 
 #figure(
   placement: none,
@@ -309,13 +279,13 @@ WELCOME); as publicações seguem em PUBLISH, confirmados por ACK, com um
 `session_id` e um `transmission_id` de cada ligação e o mesmo `message_id` de
 ponta a ponta. A @tab:f4-custo compara o que atravessou cada ligação com o
 mínimo: no sentido do broker3 seguiram 1250 PUBLISH quando bastavam 1000, porque
-o flooding também envia as 250 temperaturas `south`, que ninguém pediu do outro
+o _flooding_ também envia as 250 temperaturas `south`, que ninguém pediu do outro
 lado; no sentido contrário seguiram só as partículas, sem nada devolvido ao
 vizinho de onde veio (_split horizon_). Propagar as subscrições evitaria esses
 250 PUBLISH e 250 ACK por ligação, à custa de levar cada SUBSCRIBE e UNSUBSCRIBE
 entre brokers. Com perdas (4.2), cada ligação retransmitiu o que nela se perdeu:
 o broker2 recebeu do broker1 1383 PUBLISH para 1250 publicações e enviou 1623 ao
-broker3, e os ACK continuaram a confirmar cada um salto a salto. A @fig:f4-sub2
+broker3, e cada PUBLISH continuou a ser confirmado salto a salto. A @fig:f4-sub2
 mostra a subscrição tardia do sub2, no broker3: o
 primeiro DELIVER chega 24 ms depois do SUBSCRIBE, e depois do UNSUBSCRIBE não há
 mais nenhum.

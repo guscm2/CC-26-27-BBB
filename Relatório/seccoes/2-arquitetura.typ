@@ -113,13 +113,9 @@ entregas independentes entre si.
 == Vários brokers
 
 Na Fase 4 correm três brokers, ligados em linha pelas chaves `peer` da
-configuração (@fig:brokers). Cada cliente continua ligado a um só broker, o da sua
-configuração. Entre dois vizinhos há uma única sessão, aberta pelo de menor endereço,
-que se comporta como um cliente: envia HELLO com o papel 3 e recebe WELCOME. Para o
-broker, um vizinho é uma sessão que tanto envia como recebe publicações: recebe-as
-todas, exceto as que vieram dele (_flooding_ com _split horizon_), com os mesmos
-pendentes, retransmissões e expulsão de um subscriber. Assim, uma publicação feita
-no broker1 chega a um subscriber do broker3 depois de dois saltos entre brokers.
+configuração (@fig:brokers), e cada cliente liga-se a um só broker, o da sua
+configuração. Para um broker, um vizinho é mais uma sessão, que tanto envia como
+recebe publicações; o que os brokers trocam está na @sec:mecanismos.
 
 #figure(
   kind: image,

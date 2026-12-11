@@ -68,13 +68,10 @@
 }
 
 Esta secção acompanha duas execuções simuladas (_dry run_), com o valor de cada
-campo em cada mensagem: uma com um só broker, que passa pela sessão, pela
-subscrição e pelo mecanismo de fiabilidade com perdas; e outra com os três brokers
-da Fase 4, que mostra o que muda quando uma publicação atravessa vários saltos. Os
-bytes de cada mensagem foram gerados com as funções do `protocol.py`; os
-identificadores aleatórios (`session_id`) e as portas efémeras são os que se viram
-nas capturas da Fase 1 e da Fase 4. Os inteiros aparecem em decimal, exceto o
-1.º byte e o `session_id`, em hexadecimal, como na captura.
+campo em cada mensagem: uma com um só broker, com perdas, e outra com os três brokers
+da Fase 4. Os bytes foram gerados com as funções do `protocol.py`, e os `session_id`
+e as portas efémeras são os das capturas da Fase 1 e da Fase 4. Os inteiros estão em
+decimal, exceto o 1.º byte e o `session_id`, em hexadecimal, como na captura.
 
 == Um broker: sessão, subscrição e perdas
 
@@ -107,15 +104,11 @@ em G2 (`publish = north/station7/humidity qos=2 count=2 rate=10`), com
     comprimento do corpo e o `transmission_id` (tx), e depois o corpo.],
 ) <fig:seq-controlo>
 
-Cada cliente abre a ligação TCP e envia o HELLO com o seu papel, a porta UDP onde
-vai receber e o seu identificador; o broker responde com o WELCOME, com o mesmo
-`transmission_id`, um `session_id` novo e a sua porta de dados (7311). O pedido
-seguinte do sub1, o SUBSCRIBE, leva a garantia no 1.º byte (`38` = tipo 3, qos 2)
-e o filtro no corpo (17 bytes: 1 de comprimento e 16 de texto). O pub1 só publica
-2 s depois do WELCOME (`start_after`). No fim, cada cliente envia o BYE com o
-pedido seguinte do seu contador; o pub1 fá-lo logo que tudo fica confirmado, sem
-esperar pelo `drain`, e o sub1 ao fim da `duration`. Como o cliente fecha a
-ligação a seguir ao BYE, o OK chega a um socket fechado (@sec:testes-fase1).
+Cada pedido do cliente leva o número seguinte do seu contador, e a resposta repete-o.
+O SUBSCRIBE leva a garantia no 1.º byte (`38` = tipo 3, qos 2) e o filtro no corpo
+(1 byte de comprimento e 16 de texto). O pub1 só publica 2 s depois do WELCOME
+(`start_after`), e envia o BYE logo que tudo fica confirmado, sem esperar pelo
+`drain`; o sub1 envia-o ao fim da `duration`.
 
 #figure(
   kind: image,
@@ -145,21 +138,13 @@ ligação a seguir ao BYE, o OK chega a um socket fechado (@sec:testes-fase1).
     PUBLISH e DELIVER tem 53 bytes e cada ACK 9. À direita, o que o sub1 regista.],
 ) <fig:seq-dados>
 
-O broker confirma cada PUBLISH ao pub1 e cria um DELIVER para o sub1, com o
-`transmission_id` do contador desse destino e a sessão do sub1; o `message_id`, o
-tópico e o payload passam sem mudar. O primeiro DELIVER perde-se, mas o broker não
-espera por ele: envia o segundo logo que chega o segundo PUBLISH, 100 ms depois,
-com dois DELIVER por confirmar ao mesmo tempo. Ao fim de 250 ms sem ACK, repete só
-o tx 1, com os mesmos bytes; o tx 2, que chegou, não é repetido por causa disso.
-O sub1 regista a publicação 2 antes da 1, porque a ordem não é garantida. O ACK do
-tx 2 também se perde, e por isso o broker repete o tx 2 250 ms depois do envio
-dele. Desta vez, o DELIVER chega a um subscriber que já registou o par
-(`north/station7/humidity`, 2): por ser G2, o sub1 não o regista outra vez, mas
-confirma-o, para o broker deixar de o retransmitir. Se a entrega fosse G1 (1.º
-byte `94`), o sub1 registava-a duas vezes. Em nenhum momento o sub1 passou 5 s sem
-confirmar com algo por receber, pelo que o `evict_after` não chega a expirar. No
-fim, o registo do sub1 tem duas linhas, a da publicação 2 (aos 3100 ms) e a da 1
-(aos 3250 ms), e o do pub1 as mesmas duas.
+O primeiro DELIVER perde-se, mas o broker envia o segundo sem esperar por ele, e
+fica com dois por confirmar. Ao fim de 250 ms sem ACK repete só o tx 1, com os mesmos
+bytes, e o sub1 regista a publicação 2 antes da 1, porque a ordem não é garantida.
+O ACK do tx 2 também se perde, pelo que o broker repete o tx 2; como já registou o
+par (`north/station7/humidity`, 2) e a entrega é G2, o sub1 confirma-o sem o
+registar outra vez (em G1, com o 1.º byte `94`, registá-lo-ia duas vezes). No fim,
+o registo do sub1 tem as duas publicações, uma vez cada.
 
 == Três brokers: uma publicação através de dois saltos
 
@@ -202,15 +187,9 @@ capturas.
     broker (7311).],
 ) <fig:seq-brokers>
 
-Entre vizinhos correm as mesmas mensagens que entre um cliente e o broker: quem
-abre a sessão envia um HELLO com o papel 3, a sua porta de dados e o seu nome, e o
-outro responde com o WELCOME e um `session_id` para essa ligação. A subscrição do
-sub1 é tratada só pelo broker3; com _flooding_, os brokers não trocam subscrições.
-A publicação atravessa três saltos, e em cada um o emissor põe o seu próprio
-`transmission_id` (o pub2 o 100, o broker1 e o broker2 o 250 de cada ligação, o
-broker3 o 200 da entrega ao sub1) e o `session_id` dessa ligação. O `message_id`
-(100), o tópico e o payload não mudam do pub2 ao sub1: são estes os dois
-identificadores com dois âmbitos do enunciado. Cada ACK repete o `transmission_id`
-e o `session_id` do datagrama que confirma e só diz respeito a esse salto: o ACK
-do broker1 ao pub2 significa que o broker1 aceitou a publicação, não que o sub1 a
-recebeu, e o broker1 confirma-a antes de o broker2 a confirmar a ele.
+A subscrição do sub1 fica no broker3: com _flooding_, os brokers não trocam
+subscrições. Em cada salto, o emissor põe o seu próprio `transmission_id` (o pub2 o
+100, o broker1 e o broker2 o 250 de cada ligação, o broker3 o 200 da entrega ao sub1)
+e o `session_id` dessa ligação, enquanto o `message_id`, o tópico e o payload chegam
+ao sub1 sem mudar. Cada ACK só diz respeito ao seu salto: o broker1 confirma a
+publicação ao pub2 antes de o broker2 a confirmar a ele.
