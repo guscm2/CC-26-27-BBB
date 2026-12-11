@@ -52,7 +52,6 @@
   lang: "pt",
   // LNCS: mancha de texto de 12,2 cm × 19,3 cm, aqui centrada numa folha A4.
   page-config: (paper: "a4", margin: (left: 44mm, right: 44mm, top: 50mm, bottom: 54mm)),
-  bibliography: bibliography("referencias.bib", title: "Referências"),
 )
 
 // Figuras e tabelas flutuam para o topo ou o fundo da página, como no LaTeX (LNCS),
