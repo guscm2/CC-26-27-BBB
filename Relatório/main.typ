@@ -35,6 +35,8 @@
 #show: lncs.with(
   title: [Sistema de Vigilância e Alerta Ambiental: publicação/subscrição sobre TCP e UDP],
   running-title: [Sistema de Vigilância e Alerta Ambiental],
+  // Sem nomes no cabeçalho das páginas pares (o modelo poria "C. Gomes et al.").
+  running-author: [],
   authors: (
     author("Cristiano Gomes", insts: (uminho)),
     author("Gustavo Martins", insts: (uminho)),
