@@ -129,9 +129,9 @@ campos em mensagens concretas.
   caption: [Cabeçalho variável e payload do PUBLISH e do DELIVER.],
 ) <tab:publicacao>
 
-Ao reencaminhar, o broker reescreve só o cabeçalho fixo: o `transmission_id` e o
-`session_id` passam a ser os do salto seguinte, e o qos passa a ser a garantia
-efetiva dessa entrega. O `message_id`, os dois tamanhos, o tópico e o payload chegam
+Ao reencaminhar, o broker reescreve só o cabeçalho fixo: o tipo passa a DELIVER
+(ou fica PUBLISH, para um vizinho), o `transmission_id` e o `session_id` passam a
+ser os do salto seguinte, e o qos passa a ser a garantia efetiva dessa entrega. O `message_id`, os dois tamanhos, o tópico e o payload chegam
 ao subscriber inalterados. São, como pede o enunciado, dois identificadores com
 dois âmbitos (@tab:ids).
 
@@ -216,7 +216,7 @@ iteração do ciclo de eventos de cada processo, que espera no máximo 20 ms nos
 clientes e 50 ms no broker; é essa a sua resolução.
 
 #figure(
-  tabela((auto, auto, 1fr),
+  text(size: 8pt, tabela((auto, auto, 1fr),
     ([Temporizador], [Valor], [Onde corre e o que acontece quando expira]),
     [Retransmissão], [250 ms], [publisher e broker (por destino): reenvia a
       transmissão sem ACK, com os mesmos bytes],
@@ -234,6 +234,9 @@ clientes e 50 ms no broker; é essa a sua resolução.
       subscriber envia BYE)],
     [`at`], [config.], [subscriber, desde o arranque: envia SUBSCRIBE ou
       UNSUBSCRIBE],
-  ),
+  )),
   caption: [Temporizadores, valores e efeito quando expiram.],
 ) <tab:temporizadores>
+
+// Barreira: as figuras desta secção não passam para a seguinte.
+#place.flush()

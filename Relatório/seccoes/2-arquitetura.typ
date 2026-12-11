@@ -7,8 +7,8 @@ O sistema tem três tipos de processo: o _publisher_ (um sensor, que gera as
 leituras que a configuração pede), o _broker_ (que faz a correspondência entre
 publicações e subscrições) e o _subscriber_ (um centro de operações, que regista
 cada publicação que lhe é entregue). Cada processo é lançado pelo `run.sh`, que
-chama `src/main.py` com o papel, o identificador (`--id`) e o ficheiro de
-configuração (`--config`). Não há interface: cada processo lê a configuração, faz o
+chama #box[`src/main.py`] com o papel, o identificador (#box[`--id`]) e o ficheiro
+de configuração (#box[`--config`]). Não há interface: cada processo lê a configuração, faz o
 que ela diz e termina sozinho quando se esgota a `duration` (broker e subscriber)
 ou o `drain` (publisher). O código usa apenas a biblioteca padrão do Python 3 e está
 dividido em `protocol.py` (formatos e validação das mensagens, partilhado por
@@ -145,3 +145,6 @@ recebe publicações; o que os brokers trocam está na @sec:mecanismos.
   caption: [Os três brokers da Fase 4 e os clientes de cada um, nos ensaios da
     @sec:testes-fase4. A tracejado, o sentido em que se abre cada sessão SubControl.],
 ) <fig:brokers>
+
+// Barreira: as figuras desta secção não passam para a seguinte.
+#place.flush()

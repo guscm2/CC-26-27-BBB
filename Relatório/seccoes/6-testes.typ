@@ -71,7 +71,7 @@ com os `message_id` 1 e 2 dos registos, um a seguir ao outro e antes de qualquer
 No pub1, o primeiro PUBLISH parte 3,02 s depois do WELCOME, o `start_after` da
 configuração, e o BYE segue logo que os dois estão confirmados, sem esperar pelo
 `drain`. O RST no fim de cada lista é o do fecho sem esperar pelo OK
-(@sec:decisoes).
+(@sec:fecho).
 
 #figure(
   placement: none,
@@ -138,7 +138,7 @@ sessão fechada e terminou.
   placement: none,
   image("../figuras/ws-2.2-retransmissao.png", width: 100%),
   caption: [Ensaio 2.2: DELIVER (`94`) e ACK (`a0`) entre o broker1 e o sub1, com
-    o tempo contado a partir do pacote 1474; os bytes 2–5 são o
+    o tempo contado a partir do pacote 1474; os bytes 1–4 são o
     `transmission_id`. A preto, os dois DELIVER perdidos (`…157`, `…159`) e as
     suas repetições, 0,27 e 0,29 s depois; os do meio, já confirmados, não se
     repetem.],
@@ -184,7 +184,7 @@ código 0.
 
 *Registos* (@tab:f3-subs). Em todos os ensaios, cada subscriber registou
 todas as publicações dos tópicos que pediu e nenhuma de outro tópico; o sub5
-registou só as 100 partículas publicadas enquanto esteve subscrito. O sub2 tem
+registou só partículas publicadas enquanto esteve subscrito, 100 em cada ensaio. O sub2 tem
 exatamente as mesmas linhas do sub1, uma por publicação, apesar dos dois filtros.
 Com perdas (3.2), há linhas repetidas só nas entregas G1 (temperaturas e
 partículas do sub4); nas G2 não há nenhuma. No sub5 perdeu-se uma partícula
@@ -220,7 +220,7 @@ quando se perdia.
   caption: [Ensaio 3.1: a publicação 100 (bytes 9–12) de cada tópico. A preto,
     os PUBLISH do pub1, pub2 e pub3; a seguir a cada um, os DELIVER para os
     subscribers interessados (10.0.2.31–36 = sub1–sub6). O 1.º byte é o tipo e a
-    garantia (`84`/`94` G1, `88`/`98` G2); o 14.º é o comprimento do tópico.],
+    garantia (`84`/`94` G1, `88`/`98` G2); o byte 13 é o comprimento do tópico.],
 ) <fig:f3-fanout>
 
 #figure(
@@ -281,9 +281,8 @@ ponta a ponta. A @tab:f4-custo compara o que atravessou cada ligação com o
 mínimo: no sentido do broker3 seguiram 1250 PUBLISH quando bastavam 1000, porque
 o _flooding_ também envia as 250 temperaturas `south`, que ninguém pediu do outro
 lado; no sentido contrário seguiram só as partículas, sem nada devolvido ao
-vizinho de onde veio (_split horizon_). Propagar as subscrições evitaria esses
-250 PUBLISH e 250 ACK por ligação, à custa de levar cada SUBSCRIBE e UNSUBSCRIBE
-entre brokers. Com perdas (4.2), cada ligação retransmitiu o que nela se perdeu:
+vizinho de onde veio (_split horizon_); o que custaria a alternativa, propagar as
+subscrições, discute-se na @sec:decisoes-brokers. Com perdas (4.2), cada ligação retransmitiu o que nela se perdeu:
 o broker2 recebeu do broker1 1383 PUBLISH para 1250 publicações e enviou 1623 ao
 broker3, e cada PUBLISH continuou a ser confirmado salto a salto. A @fig:f4-sub2
 mostra a subscrição tardia do sub2, no broker3: o

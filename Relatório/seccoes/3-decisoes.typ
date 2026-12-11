@@ -77,10 +77,11 @@ confirmado.
 
 == Garantias e duplicados
 
-*G2: duplicados eliminados no subscriber, por tópico e `message_id`.* O par
-(tópico, `message_id`) é o único identificador que não muda pelo caminho: uma
-retransmissão do publisher ou um segundo salto entre brokers geram
-`transmission_id` novos para a mesma publicação. Em G1 não há tabela, como o
+*G2: duplicados eliminados no subscriber, por tópico e `message_id`.* O
+`transmission_id` identifica um envio num salto, não a publicação: muda em cada
+salto entre brokers, e uma publicação que um broker receba duas vezes (por se ter
+perdido o ACK) seguiria com outro `transmission_id`. O par (tópico, `message_id`)
+é o que o enunciado usa para identificar uma publicação, e não muda pelo caminho. Em G1 não há tabela, como o
 enunciado pede, e a diferença entre os dois níveis é uma só condição no subscriber.
 Uma repetição G2 é confirmada, mesmo sem ser registada, para o broker parar de a
 retransmitir; e a linha é escrita no registo antes do ACK, para que uma publicação
@@ -106,7 +107,7 @@ sem o `*`. Para cada publicação, o broker percorre os subscribers e os seus fi
 Uma árvore por níveis ou uma tabela indexada por prefixo só compensariam com milhares
 de filtros; com algumas dezenas, a lista é mais simples e igualmente rápida.
 
-== Expulsão, cancelamento e fecho
+== Expulsão, cancelamento e fecho <sec:fecho>
 
 *O prazo de expulsão só conta com pendentes.* O enunciado define o `evict_after`
 como o tempo sem confirmar _havendo algo por entregar_. Contar só nessa situação faz
@@ -125,12 +126,15 @@ vê a ligação fechar, e o cliente não depende de nada que viesse depois; espe
 OK só atrasaria o fim do processo. A consequência, visível nas capturas, é que o OK
 chega a um socket já fechado e o sistema operativo do cliente responde com RST.
 
-== Vários brokers
+== Vários brokers <sec:decisoes-brokers>
 
 *Os mesmos dois protocolos, sem tipos novos.* Para um broker, um vizinho é uma
 sessão que recebe publicações, como um subscriber, e as envia, como um publisher.
 Reutilizar as mensagens, os pendentes, as retransmissões e a expulsão que já
-existiam evitou acrescentar o que quer que fosse aos cabeçalhos.
+existiam evitou acrescentar o que quer que fosse aos cabeçalhos. Entre brokers,
+uma publicação viaja com a garantia do fluxo, e não com a dos subscribers, porque
+um broker não sabe o que pedem os subscribers dos outros: é o broker de cada
+subscriber que aplica, na entrega, a garantia efetiva.
 
 *Abre a sessão o de menor endereço.* Se ambos os vizinhos se tiverem como `peer`,
 cada um decide sozinho, só com a sua configuração, quem abre, e nunca há duas sessões
