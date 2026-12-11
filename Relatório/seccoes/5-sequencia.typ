@@ -83,6 +83,7 @@ em G2 (`publish = north/station7/humidity qos=2 count=2 rate=10`), com
 
 #figure(
   kind: image,
+  placement: none,
   sequencia(
     ([pub1], [broker1], [sub1]), (14mm, 58mm, 104mm),
     (
@@ -112,6 +113,7 @@ O SUBSCRIBE leva a garantia no 1.º byte (`38` = tipo 3, qos 2) e o filtro no co
 
 #figure(
   kind: image,
+  placement: none,
   sequencia(
     ([pub1], [broker1], [sub1]), (14mm, 58mm, 104mm), passo: 8.5mm,
     (
@@ -155,8 +157,16 @@ subscreve `north/*` em G2, e o pub2, no broker1, publica a humidade em G2. A
 500", 57 bytes) do pub2 até ao sub1, na ordem em que os pacotes aparecem nas
 capturas.
 
+A subscrição do sub1 fica no broker3: com _flooding_, os brokers não trocam
+subscrições. Em cada salto, o emissor põe o seu próprio `transmission_id` (o pub2 o
+100, o broker1 e o broker2 o 250 de cada ligação, o broker3 o 200 da entrega ao sub1)
+e o `session_id` dessa ligação, enquanto o `message_id`, o tópico e o payload chegam
+ao sub1 sem mudar. Cada ACK só diz respeito ao seu salto: o broker1 confirma a
+publicação ao pub2 antes de o broker2 a confirmar a ele.
+
 #figure(
   kind: image,
+  placement: none,
   sequencia(
     ([pub2], [broker1], [broker2], [broker3], [sub1]), (9mm, 35mm, 61mm, 87mm, 113mm),
     passo: 9.5mm, fonte: 5.8pt,
@@ -186,10 +196,3 @@ capturas.
     e o payload são os mesmos em todos. Os HELLO levam também a porta de dados do
     broker (7311).],
 ) <fig:seq-brokers>
-
-A subscrição do sub1 fica no broker3: com _flooding_, os brokers não trocam
-subscrições. Em cada salto, o emissor põe o seu próprio `transmission_id` (o pub2 o
-100, o broker1 e o broker2 o 250 de cada ligação, o broker3 o 200 da entrega ao sub1)
-e o `session_id` dessa ligação, enquanto o `message_id`, o tópico e o payload chegam
-ao sub1 sem mudar. Cada ACK só diz respeito ao seu salto: o broker1 confirma a
-publicação ao pub2 antes de o broker2 a confirmar a ele.
